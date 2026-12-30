@@ -36,16 +36,24 @@ jobs:
           n=$(date -u +%Y%m%d%H%M)
           echo "build=$n" >> "$GITHUB_OUTPUT"
           echo "VOIDCONNECT_BUILD=$n" >> "$GITHUB_ENV"
+      - name: Tauri, which makes the installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir tauri
+          curl -fsSL --retry 3 -o tauri.zip https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-pc-windows-msvc.zip
+          echo 'b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c *tauri.zip' | sha256sum -c
+          # The one from Windows, which knows zip files.
+          /c/Windows/System32/tar.exe -xf tauri.zip -C tauri
+          tauri/cargo-tauri.exe tauri --version
       - name: Client and server
         run: cargo build --release --locked -p vc-receiver -p vc-client --features tauri/custom-protocol
       - name: Client installer
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/tauri" public
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tauri.zip" https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-pc-windows-msvc.zip
-          (cd "$RUNNER_TEMP" && echo 'b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c *tauri.zip' | sha256sum -c)
-          unzip -q "$RUNNER_TEMP/tauri.zip" -d "$RUNNER_TEMP/tauri"
+          mkdir public
           (cd client && "$RUNNER_TEMP/tauri/cargo-tauri.exe" tauri bundle --bundles nsis)
           cp target/release/bundle/nsis/*-setup.exe public/VoidConnect-Client-Setup.exe
           cp target/release/VoidConnect-Receiver.exe public/VoidConnect-Server.exe
