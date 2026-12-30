@@ -49,6 +49,23 @@ impl Ctl {
     pub fn watching(&self) -> Option<u32> { self.wish.lock().unwrap().0.map(|w| w.display) }
 }
 
+/// Holds pictures back when they turn out bigger than planned. OpenH264 has a floor it doesn't go below,
+/// so with a film on the screen it's fewer pictures that keep a thin line from clogging up.
+struct Purse { owed: f64, at: Instant }
+impl Purse {
+    /// A single big picture may pass, like the first one.
+    const SPARE: f64 = 0.25;
+    fn new() -> Self { Self { owed: 0.0, at: Instant::now() } }
+    /// How long to wait after a picture of this many bytes.
+    fn pay(&mut self, bytes: usize, kbps: u32, now: Instant) -> Duration {
+        self.owed = (self.owed - now.saturating_duration_since(self.at).as_secs_f64()).max(0.0) + bytes as f64 * 8.0 / (kbps.max(1) as f64 * 1000.0);
+        self.at = now;
+        // Never frozen for long, not even after a change of the whole screen.
+        self.owed = self.owed.min(Self::SPARE + 1.0);
+        Duration::from_secs_f64((self.owed - Self::SPARE).max(0.0))
+    }
+}
+
 /// Biggest even size within the limits. Never bigger than the screen.
 pub fn fit(w: usize, h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
     let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
@@ -110,6 +127,7 @@ fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::
     let (mut seen, mut pic): (u64, Option<Arc<Frame>>) = (0, None);
     // A picture that stands still is sent a few more times, each time sharper.
     let mut polish = 0;
+    let mut purse = Purse::new();
     let (mut due, mut judged, mut fresh) = (Instant::now(), Instant::now(), false);
     ctl.key.store(true, Relaxed);
     ctl.sent.lock().unwrap().out.clear();
@@ -140,6 +158,8 @@ fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::
         let bgra = fitter.fit(&f, *w, *h)?;
         fresh = false;
         let Some(p) = e.encode(bgra, key)? else { polish = polish.max(1); if key { ctl.key.store(true, Relaxed) } continue };
+        let now = Instant::now();
+        due = due.max(now + purse.pay(p.data.len(), rate, now));
         *seq = seq.wrapping_add(1);
         ctl.sent.lock().unwrap().out.push_back((*seq, Instant::now()));
         let head = FrameHead { seq: *seq, key: p.key, w: *w as u16, h: *h as u16, len: p.data.len() as u32 };
@@ -163,6 +183,21 @@ mod tests {
         assert_eq!(fit(1366, 768, 480, 270), (480, 270));
         assert_eq!(fit(1367, 769, 9999, 9999), (1366, 768));
         assert_eq!(fit(1080, 1920, 640, 360), (202, 360));
+    }
+    #[test]
+    fn stays_within_the_rate() {
+        // 30 pictures a second that are five times as big as they should be.
+        let (mut p, mut t, start, mut bytes) = (Purse::new(), Instant::now(), Instant::now(), 0);
+        while t < start + Duration::from_secs(20) {
+            bytes += 31_250;
+            t += p.pay(31_250, 1500, t).max(Duration::from_millis(33));
+        }
+        let kbps = bytes * 8 / 1000 / 20;
+        assert!((1300..1700).contains(&kbps), "{kbps}");
+        // Small ones aren't slowed down, and one big one isn't either.
+        let (mut p, t) = (Purse::new(), Instant::now());
+        for i in 0..60 { assert!(p.pay(5000, 1500, t + Duration::from_millis(33 * i)).is_zero()) }
+        assert!(Purse::new().pay(40_000, 1500, Instant::now()).is_zero());
     }
     #[test]
     fn distance_is_no_congestion() {
