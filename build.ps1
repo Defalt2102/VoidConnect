@@ -1,9 +1,9 @@
 # Installs everything VoidConnect needs, then tests and builds it.
 # Run it as your normal user. Windows asks for administrator rights only if Git or the C++ tools are missing.
 #   powershell -ExecutionPolicy Bypass -File build.ps1 [-Relay ADDRESS] [-SkipTests] [-Folder PATH]
-# The relay is the one computer with a public address that brings all others together. It's asked for once and remembered.
+# The relay is the one computer with a public address that brings all others together. The setups already know its address.
 param(
-    [string]$Relay = '',
+    [string]$Relay = 'voidconnect.nuggetguild.com',
     [string]$Folder = (Join-Path $HOME 'VoidConnect'),
     [string]$Out = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'VoidConnect Setup'),
     [switch]$SkipTests
@@ -54,12 +54,8 @@ function Get-Relay {
     Step 'Relay'
     $file = Join-Path $env:LOCALAPPDATA 'VoidConnect-build\relay.json'
     $known = if (Test-Path $file) { Get-Content $file -Raw | ConvertFrom-Json }
-    $address = "$Relay".Trim()
-    if (-not $address -and $known) { $address = $known.address }
-    while ($address -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d+)?$') {
-        if ($address) { Write-Host "$address is not an address." }
-        $address = (Read-Host 'Public address of the server that brings the others together, like relay.example.com or 203.0.113.7').Trim()
-    }
+    $address = $Relay.Trim()
+    if ($address -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d+)?$') { throw "$address is not an address. Leave out http:// and everything after the name." }
     $key = if ($known) { $known.key } else {
         $letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
         $bytes = New-Object byte[] 16
@@ -71,7 +67,10 @@ function Get-Relay {
     @{ address = $address; key = $key } | ConvertTo-Json | Set-Content $file -Encoding ASCII
     $env:VOIDCONNECT_RELAY = $address
     $env:VOIDCONNECT_RELAY_KEY = $key
-    Write-Host "$address"
+    Write-Host $address
+    # Only a hint, as the setups contain the name and it can start to exist later.
+    try { $ip = [Net.Dns]::GetHostAddresses(($address -replace ':\d+$')) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1 } catch { $ip = $null }
+    if ($ip) { Write-Host "It points to $ip." } else { Write-Host "This name doesn't exist yet. Create it at your domain provider before you connect." -ForegroundColor Yellow }
 }
 function Install-Git {
     Step 'Git'
@@ -145,6 +144,12 @@ function Build {
         Copy-Item $server (Join-Path $Out 'VoidConnect Server Setup.exe') -Force
         # The same program. It looks at its name to know that it's the relay.
         Copy-Item $server (Join-Path $Out 'VoidConnect Relay Server Setup.exe') -Force
+        # For a relay on Linux: one file with the key and the source, built over there.
+        $pack = Join-Path $temp 'source.tar.gz'
+        Run 'Packing the relay' { git archive --format=tar.gz -o $pack HEAD }
+        $script = [IO.File]::ReadAllText((Join-Path $Folder 'relay/setup.sh')).Replace('@KEY@', $env:VOIDCONNECT_RELAY_KEY)
+        $source = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pack), 'InsertLineBreaks')
+        [IO.File]::WriteAllText((Join-Path $Out 'VoidConnect Relay Linux Setup.sh'), ("$script`n__SOURCE__`n$source`n" -replace "`r", ''))
     } finally { Pop-Location }
 }
 
@@ -165,7 +170,10 @@ try {
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
     Step ('Done in {0:n0} minutes' -f ((Get-Date) - $began).TotalMinutes)
     Write-Host "Your files are in: $Out"
-    Write-Host "  VoidConnect Relay Server Setup.exe   first, on $env:VOIDCONNECT_RELAY"
+    Write-Host "First, one of these on $env:VOIDCONNECT_RELAY"
+    Write-Host '  VoidConnect Relay Server Setup.exe   if it runs Windows'
+    Write-Host '  VoidConnect Relay Linux Setup.sh     if it runs Linux: sudo bash "VoidConnect Relay Linux Setup.sh"'
+    Write-Host 'Then'
     Write-Host '  VoidConnect Server Setup.exe         on every other server'
     Write-Host '  VoidConnect Client Setup.exe         on the computers you connect from'
     Write-Host 'The setups contain the key of your relay, so only give them to people you trust.'

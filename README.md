@@ -8,13 +8,15 @@ See and control your Windows servers from one window.
 
 ## Set it up
 
-`build.ps1` makes three setups in **VoidConnect Setup** on the desktop. None of them asks anything except the administrator question of Windows.
+`build.ps1` makes the setups in **VoidConnect Setup** on the desktop. None of them asks anything except the administrator question of Windows.
 
-1. **VoidConnect Relay Server Setup** on the server with the public address you gave to `build.ps1`. It becomes a normal server and the meeting point for all others.
+1. **VoidConnect Relay Server Setup** on `voidconnect.nuggetguild.com`. It becomes a normal server and the meeting point for all others. If that one runs Linux, use `sudo bash "VoidConnect Relay Linux Setup.sh"` there instead. It's only the meeting point then.
 2. **VoidConnect Server Setup** on every other server. No ports have to be opened there.
 3. **VoidConnect Client Setup** on your laptop.
 
 If a router or a cloud firewall is in front of the relay, open these ports there. The Windows firewall is taken care of.
+
+The name only has to point to the server. The relay doesn't use HTTP, so it needs no web server settings and no SSL certificate. With Cloudflare, set the name to "DNS only".
 
 | Port | For |
 | --- | --- |
@@ -73,7 +75,7 @@ Drop files on a server's screen to upload them. In full screen, move the mouse t
 
 ## Build it
 
-On Windows, one script installs what's missing, runs the tests, and puts the setups in **VoidConnect Setup** on the desktop. The first time it asks for the public address of your relay:
+On Windows, one script installs what's missing, runs the tests, and puts the setups in **VoidConnect Setup** on the desktop. The relay is `voidconnect.nuggetguild.com`, unless you give another one with `-Relay ADDRESS`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
