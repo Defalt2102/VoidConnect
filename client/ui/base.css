@@ -1,0 +1,59 @@
+/* VoidSuite tokens, as given in the rules. */
+@font-face { font-family: 'Onest Variable'; src: url(onest.woff2) format('woff2'); font-weight: 100 900; font-display: block }
+@font-face { font-family: 'Dela Gothic One'; src: url(dela.woff2) format('woff2'); font-weight: 400; font-display: block }
+:root {
+  --void: #0c0716; --surface: #171026; --raised: #231938; --line: #30244a;
+  --ink: #efe9fb; --dim: #a99cc9; --ember: #ffb56b; --bad: #ff8b9a; --dot: #43355f;
+  --accent: oklch(.72 .17 300); --accent-ink: #160830; --badge-ink: #2a1300;
+  --online: #45d483; --away: #ffb84d; --busy: var(--bad); --nebula: .3;
+  --shadow: 0 1px 0 #ffffff0d inset, 0 18px 50px -12px #000c;
+  --display: 'Dela Gothic One', 'Onest Variable', 'Onest', sans-serif;
+  --body: 'Onest Variable', 'Onest', 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+  --ease: cubic-bezier(.16, 1, .3, 1);
+  --spring: linear(0, .009, .035 2.1%, .141, .281 6.7%, .723 12.9%, .938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, .991, .977 51%, .974 53.8%, .975 57.1%, .997 69.8%, 1.003 76.9%, 1.004 83.8%, 1);
+  color-scheme: dark;
+}
+[data-theme=light] {
+  --void: #f4f0fb; --surface: #fcfaff; --raised: #f0eafa; --line: #dbd0ee;
+  --ink: #1e1236; --dim: #655680; --ember: #a84a08; --bad: #b3203a; --dot: #c3b5de;
+  --accent: oklch(.5 .22 300); --accent-ink: #fff; --badge-ink: #fff; --nebula: .16;
+  --shadow: 0 1px 0 #fff inset, 0 18px 44px -16px #4b2a8a4d;
+  color-scheme: light;
+}
+* { box-sizing: border-box; margin: 0 }
+html, body { height: 100% }
+body { background: var(--void); color: var(--ink); font: 400 15px/1.5 var(--body); overflow: hidden; user-select: none; scrollbar-color: var(--line) transparent; scrollbar-width: thin; transition: background .2s, color .2s }
+h1, h2, h3 { font: 400 19px/1.15 var(--display) }
+p { text-wrap: pretty }
+button, input, select, textarea { font: inherit; color: inherit }
+button { font-size: 14px; font-weight: 550; display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 11px; border: 1px solid var(--line); background: var(--raised); cursor: pointer; white-space: nowrap; transition: border-color .2s, background .2s, color .2s, scale .4s var(--spring) }
+button:hover { border-color: var(--accent) }
+button:active { scale: .94 }
+button:disabled { opacity: .5; cursor: default; scale: 1; border-color: var(--line) }
+button.main { background: var(--accent); border-color: transparent; color: var(--accent-ink) }
+button.main:hover { background: color-mix(in oklab, var(--accent) 88%, var(--ink)) }
+button.ghost, button.icon { background: none; border-color: transparent }
+button.icon { width: 32px; height: 32px; padding: 0; border-radius: 10px; color: var(--dim); flex: none }
+button:is(.ghost, .icon):hover { background: var(--raised); color: var(--ink) }
+button.icon[aria-pressed=true] { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent) }
+button.bad { color: var(--bad) }
+button.bad:hover { border-color: var(--bad) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+input:not([type=checkbox]), select, textarea { height: 40px; width: 100%; padding: 0 12px; border-radius: 11px; border: 1px solid var(--line); background: var(--raised); font-size: 14px; user-select: text; transition: border-color .2s, box-shadow .2s }
+textarea { height: auto; min-height: 84px; padding: 10px 12px; resize: vertical }
+:is(input:not([type=checkbox]), select, textarea):focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent) }
+::placeholder { color: var(--dim); opacity: 1 }
+input[type=checkbox] { appearance: none; flex: none; width: 42px; height: 24px; border-radius: 99px; background: var(--raised); border: 1px solid var(--line); position: relative; cursor: pointer; transition: background .2s, border-color .2s }
+input[type=checkbox]::after { content: ''; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--dim); transition: translate .45s var(--spring), background .2s }
+input[type=checkbox]:checked { background: var(--accent); border-color: transparent }
+input[type=checkbox]:checked::after { translate: 18px; background: var(--accent-ink) }
+kbd { font: 600 11px/1 var(--body); color: var(--dim); padding: 4px 6px; border-radius: 6px; background: var(--raised); border: 1px solid var(--line); white-space: nowrap }
+.ic { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
+.block { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--shadow) }
+.dim { color: var(--dim) }
+.hint { font-size: 12.5px; color: var(--dim); line-height: 1.45 }
+.chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border-radius: 99px; font-size: 12px; font-weight: 550; background: color-mix(in srgb, var(--accent) 17%, var(--surface)); color: var(--ink); white-space: nowrap }
+.badge { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 99px; font-size: 11.5px; font-weight: 650; background: var(--ember); color: var(--badge-ink); white-space: nowrap }
+.canvas { position: fixed; inset: 0; background: radial-gradient(circle, var(--dot) 1px, transparent 1.4px) 0 0 / 28px 28px }
+.canvas i { position: absolute; inset: 0; background: radial-gradient(circle, var(--accent) 1.2px, transparent 1.7px) 0 0 / 28px 28px; mask: radial-gradient(150px circle at var(--mx, -300px) var(--my, -300px), #000, transparent) }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important } }

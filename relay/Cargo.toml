@@ -1,0 +1,18 @@
+[package]
+name = "vc-relay"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "voidconnect-relay"
+path = "src/main.rs"
+
+[dependencies]
+vc-proto = { path = "../proto" }
+anyhow.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+quinn.workspace = true
+rand = "0.8"

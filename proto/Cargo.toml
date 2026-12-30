@@ -1,0 +1,16 @@
+[package]
+name = "vc-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+serde.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"

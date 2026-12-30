@@ -1,0 +1,24 @@
+[package]
+name = "vc-client"
+version.workspace = true
+edition.workspace = true
+description = "VoidConnect"
+
+[[bin]]
+name = "VoidConnect"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+vc-proto = { path = "../proto" }
+anyhow.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+tauri = { version = "2", features = [] }
+rfd = { version = "0.15", default-features = false }
+arboard = { version = "3", default-features = false }

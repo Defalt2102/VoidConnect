@@ -1,0 +1,275 @@
+//! One lasting connection per server. An idle one costs a few packets a second, so fifty of them are no problem,
+//! and opening a screen takes no time because the way is already there.
+use crate::keep::{Keep, Server};
+use anyhow::{anyhow, bail, Result};
+use serde::Serialize;
+use serde_json::json;
+use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tauri::{ipc::{Channel, InvokeResponseBody}, AppHandle, Emitter};
+use tokio::{sync::{mpsc, Notify, Semaphore}, task::JoinHandle};
+use vc_proto::{net::*, pair, route::*, *};
+
+pub type Eye = Channel<InvokeResponseBody>;
+#[derive(Default)]
+struct Live {
+    conn: Option<quinn::Connection>,
+    tell: Option<mpsc::UnboundedSender<ClientMsg>>,
+    /// What the window wants to see, so it's asked for again after a break.
+    wish: Option<VideoWish>,
+    eye: Option<Eye>,
+    said: HashMap<&'static str, serde_json::Value>,
+}
+struct Link { live: Arc<Mutex<Live>>, hurry: Arc<Notify>, task: JoinHandle<()> }
+pub struct Fleet {
+    pub app: AppHandle,
+    pub keep: Arc<Keep>,
+    node: Node,
+    relay: RelayLink,
+    links: Mutex<HashMap<String, Link>>,
+    doors: Semaphore,
+    /// The server in front, the only one that gets this computer's clipboard.
+    pub front: Mutex<Option<String>>,
+    pub clip: Mutex<Option<String>>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found { pub ident: String, pub host: String, pub known: bool }
+
+impl Fleet {
+    pub fn new(app: AppHandle, keep: Arc<Keep>) -> Result<Arc<Self>> {
+        let node = Node::new(&keep.identity, "0.0.0.0:0".parse()?, false)?;
+        Ok(Arc::new(Self { app, keep, node, relay: Default::default(), links: Default::default(), doors: Semaphore::new(12), front: Default::default(), clip: Default::default() }))
+    }
+    /// Starts what's new and ends what's gone from the list.
+    pub fn sync(self: &Arc<Self>) {
+        let want: Vec<String> = self.keep.data.lock().unwrap().servers.iter().map(|s| s.id.clone()).collect();
+        let mut l = self.links.lock().unwrap();
+        l.retain(|id, k| { let stay = want.contains(id); if !stay { k.task.abort(); if let Some(c) = &k.live.lock().unwrap().conn { c.close(0u32.into(), b"") } } stay });
+        for id in want {
+            if l.contains_key(&id) { continue }
+            let (live, hurry) = (Arc::new(Mutex::new(Live::default())), Arc::new(Notify::new()));
+            let task = tokio::spawn(self.clone().hold(id.clone(), live.clone(), hurry.clone()));
+            l.insert(id, Link { live, hurry, task });
+        }
+    }
+    /// Tries everything that's offline again at once, after a change of settings or when the laptop wakes up.
+    pub fn hurry(&self, id: Option<&str>) { for (k, l) in self.links.lock().unwrap().iter() { if id.is_none_or(|i| i == k) { l.hurry.notify_one() } } }
+    fn live(&self, id: &str) -> Result<Arc<Mutex<Live>>> { self.links.lock().unwrap().get(id).map(|l| l.live.clone()).ok_or_else(|| anyhow!("That server isn’t in the list.")) }
+    fn conn(&self, id: &str) -> Result<quinn::Connection> { self.live(id)?.lock().unwrap().conn.clone().ok_or_else(|| anyhow!("The server is offline.")) }
+    fn say(&self, live: &Mutex<Live>, id: &str, kind: &'static str, what: serde_json::Value) {
+        if matches!(kind, "state" | "stats" | "displays" | "info") { live.lock().unwrap().said.insert(kind, what.clone()); }
+        let _ = self.app.emit("vc", json!({ "id": id, "kind": kind, "is": what }));
+    }
+    /// Everything last heard, for a window that has just loaded.
+    pub fn said(&self) -> HashMap<String, HashMap<&'static str, serde_json::Value>> {
+        self.links.lock().unwrap().iter().map(|(k, l)| (k.clone(), l.live.lock().unwrap().said.clone())).collect()
+    }
+
+    async fn hold(self: Arc<Self>, id: String, live: Arc<Mutex<Live>>, hurry: Arc<Notify>) {
+        let mut wait = 1.0f32;
+        loop {
+            let Some(s) = self.keep.server(&id) else { return };
+            self.say(&live, &id, "state", json!({ "is": "connecting" }));
+            let r = { let _d = self.doors.acquire().await; self.reach(&s.addr, &s.ident).await };
+            let e = match r {
+                Ok((conn, direct)) if peer_fingerprint(&conn).as_deref() == Some(&s.fingerprint) => {
+                    let t = Instant::now();
+                    let e = self.talk(&s, &conn, direct, &live).await.err().unwrap_or_else(|| anyhow!("The connection ended."));
+                    let unpaired = matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == 2u32.into());
+                    conn.close(0u32.into(), b"");
+                    { let mut l = live.lock().unwrap(); l.conn = None; l.tell = None; }
+                    if t.elapsed() > Duration::from_secs(10) { wait = 1.0 }
+                    if unpaired { wait = 60.0; anyhow!("This device is no longer paired with it.") } else { e }
+                }
+                Ok((conn, _)) => { conn.close(0u32.into(), b""); wait = 60.0; anyhow!("Another computer answers there, its key doesn’t match. Pair it again if it was set up anew.") }
+                Err(e) => e,
+            };
+            self.say(&live, &id, "state", json!({ "is": "offline", "why": e.to_string() }));
+            // Slightly different for everyone, so fifty servers don't knock at the relay together.
+            let mix = 0.8 + (id.bytes().map(|b| b as u32).sum::<u32>() % 40) as f32 / 100.0;
+            tokio::select! { _ = tokio::time::sleep(Duration::from_secs_f32(wait * mix)) => wait = (wait * 1.7).min(45.0), _ = hurry.notified() => wait = 1.0 }
+        }
+    }
+    /// By address first if there is one, otherwise with the relay's help.
+    async fn reach(&self, addr: &str, ident: &str) -> Result<(quinn::Connection, bool)> {
+        let mut last = anyhow!("There is neither an address nor a relay for it.");
+        if !addr.is_empty() {
+            match async { self.node.dial(resolve(addr, DEFAULT_PORT).await?, Duration::from_secs(4)).await }.await { Ok(c) => return Ok((c, true)), Err(e) => last = e }
+        }
+        let s = self.keep.settings();
+        if ident.is_empty() || s.relay.is_empty() { return Err(last) }
+        let r = self.relay.get(&self.node, &s.relay, &s.relay_key).await?;
+        reach(&self.node, &r, ident).await
+    }
+    async fn talk(self: &Arc<Self>, s: &Server, conn: &quinn::Connection, direct: bool, live: &Arc<Mutex<Live>>) -> Result<()> {
+        let id = &s.id;
+        let (mut w, mut r) = conn.open_bi().await?;
+        w.set_priority(10)?;
+        send(&mut w, &Open::Control { name: self.keep.settings().device, version: VERSION.into() }).await?;
+        let ServerMsg::Welcome(info) = tokio::time::timeout(Duration::from_secs(8), recv(&mut r)).await?? else { bail!("It gave an odd answer.") };
+        let (tell, mut told) = mpsc::unbounded_channel();
+        {
+            let mut l = live.lock().unwrap();
+            l.conn = Some(conn.clone());
+            if l.wish.is_some() { let _ = tell.send(ClientMsg::Video(l.wish)); }
+            l.tell = Some(tell);
+        }
+        if info.macs != s.macs || info.os != s.os { let _ = self.keep.change(|d| if let Some(x) = d.servers.iter_mut().find(|x| x.id == *id) { x.macs = info.macs.clone(); x.os = info.os.clone(); }); }
+        self.say(live, id, "info", serde_json::to_value(&info)?);
+        self.say(live, id, "state", json!({ "is": "online", "direct": direct, "ms": conn.rtt().as_millis() as u64 }));
+        let write = async { while let Some(m) = told.recv().await { send(&mut w, &m).await? } anyhow::Ok(()) };
+        let read = async {
+            loop {
+                match recv(&mut r).await? {
+                    ServerMsg::Welcome(_) => {}
+                    ServerMsg::Displays(d) => self.say(live, id, "displays", serde_json::to_value(d)?),
+                    ServerMsg::Stats { cpu, mem_used, mem_total, uptime, user } => self.say(live, id, "stats", json!({ "cpu": cpu, "memUsed": mem_used, "memTotal": mem_total, "uptime": uptime, "user": user })),
+                    ServerMsg::Cursor { w, h, hot_x, hot_y, rgba } => if rgba.len() == w as usize * h as usize * 4 { self.say(live, id, "cursor", json!({ "w": w, "h": h, "x": hot_x, "y": hot_y, "rgba": rgba })) },
+                    ServerMsg::CursorHidden => self.say(live, id, "cursor", json!(null)),
+                    ServerMsg::Encoder(n) => self.say(live, id, "encoder", json!(n)),
+                    ServerMsg::Notice(n) => self.say(live, id, "notice", json!(n)),
+                    // Only from the server in front, the others stay out of this computer's clipboard.
+                    ServerMsg::Clipboard(t) => if self.keep.settings().clipboard && self.front.lock().unwrap().as_ref() == Some(id) { *self.clip.lock().unwrap() = Some(t) },
+                }
+            }
+            #[allow(unreachable_code)]
+            anyhow::Ok(())
+        };
+        let watch = async {
+            let mut v = conn.accept_uni().await?;
+            loop {
+                let mut h = [0u8; FrameHead::SIZE];
+                v.read_exact(&mut h).await?;
+                let head = FrameHead::from_bytes(&h);
+                if head.len > 32 << 20 { bail!("a picture is too big") }
+                let mut b = vec![0u8; FrameHead::SIZE + head.len as usize];
+                b[..FrameHead::SIZE].copy_from_slice(&h);
+                v.read_exact(&mut b[FrameHead::SIZE..]).await?;
+                let eye = live.lock().unwrap().eye.clone();
+                if let Some(e) = eye { let _ = e.send(InvokeResponseBody::Raw(b)); }
+            }
+            #[allow(unreachable_code)]
+            anyhow::Ok(())
+        };
+        let pulse = async {
+            let mut before = conn.stats().udp_rx.bytes;
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let now = conn.stats().udp_rx.bytes;
+                self.say(live, id, "state", json!({ "is": "online", "direct": direct, "ms": conn.rtt().as_millis() as u64, "rate": (now - before) / 2 }));
+                before = now;
+            }
+            #[allow(unreachable_code)]
+            anyhow::Ok(())
+        };
+        tokio::select! { x = write => x, x = read => x, x = watch => x, x = pulse => x }
+    }
+
+    pub fn tell(&self, id: &str, m: ClientMsg) -> Result<()> {
+        self.live(id)?.lock().unwrap().tell.as_ref().and_then(|t| t.send(m).ok()).ok_or_else(|| anyhow!("The server is offline."))
+    }
+    pub fn look(&self, id: &str, eye: Eye) -> Result<()> { self.live(id)?.lock().unwrap().eye = Some(eye); Ok(()) }
+    pub fn wish(&self, id: &str, w: Option<VideoWish>) -> Result<()> {
+        let l = self.live(id)?;
+        let mut l = l.lock().unwrap();
+        l.wish = w;
+        if let Some(t) = &l.tell { let _ = t.send(ClientMsg::Video(w)); }
+        Ok(())
+    }
+    /// Asks the ones that are awake in the same group, as only they are in the sleeping server's network.
+    pub fn wake(&self, id: &str) -> Result<usize> {
+        let s = self.keep.server(id).ok_or_else(|| anyhow!("That server isn’t in the list."))?;
+        if s.macs.is_empty() { bail!("It has to have been online once before it can be woken.") }
+        let near: Vec<String> = self.keep.data.lock().unwrap().servers.iter().filter(|o| o.group == s.group && o.id != s.id).map(|o| o.id.clone()).collect();
+        let n = near.iter().filter(|o| s.macs.iter().all(|m| self.tell(o, ClientMsg::Wake(m.clone())).is_ok())).count();
+        if n == 0 { bail!("Waking needs another server of the same group that’s online in the same network.") }
+        Ok(n)
+    }
+
+    pub async fn found(&self) -> Result<Vec<Found>> {
+        let s = self.keep.settings();
+        if s.relay.is_empty() { bail!("Set up a relay in the settings first.") }
+        let RelaySay::List(l) = self.relay.get(&self.node, &s.relay, &s.relay_key).await?.ask(&RelayAsk::List).await? else { bail!("The relay gave an odd answer.") };
+        let known: Vec<String> = self.keep.data.lock().unwrap().servers.iter().map(|s| s.ident.clone()).collect();
+        let mut l: Vec<Found> = l.into_iter().map(|x| Found { known: known.contains(&x.id), ident: x.id, host: x.host }).collect();
+        l.sort_by_cached_key(|x| (x.known, x.host.to_lowercase()));
+        Ok(l)
+    }
+    /// `at` is an ID or an address.
+    pub async fn pair(self: &Arc<Self>, at: &str, code: &str, name: &str, group: &str) -> Result<Server> {
+        if pair::normalize(code).is_none() { bail!("A pairing code has 16 letters and digits.") }
+        let ident = as_id(at);
+        let (conn, _) = match &ident {
+            Some(i) => { if self.keep.settings().relay.is_empty() { bail!("An ID needs a relay. Set one up in the settings, or enter an address.") } self.reach("", i).await? }
+            None => self.reach(at, "").await?,
+        };
+        let r = async {
+            let fp = peer_fingerprint(&conn).ok_or_else(|| anyhow!("It shows no certificate."))?;
+            let (mut w, mut r) = conn.open_bi().await?;
+            send(&mut w, &Open::Pair { name: self.keep.settings().device, proof: pair::prove(&conn, code, b"client")? }).await?;
+            match tokio::time::timeout(Duration::from_secs(10), recv(&mut r)).await?? {
+                // Without this proof it could be anyone who took the code and said yes.
+                Reply::Paired { proof, info } if pair::check(&conn, code, b"receiver", &proof) => Ok((fp, info)),
+                Reply::Error(e) => bail!(e),
+                _ => bail!("This isn’t the server the code came from."),
+            }
+        }.await;
+        conn.close(0u32.into(), b"");
+        let (fp, info): (String, HostInfo) = r?;
+        let s = Server {
+            id: fp[..16].into(), name: if name.trim().is_empty() { info.host } else { name.trim().into() }, group: group.trim().into(), ident: short_id(&fp),
+            addr: if ident.is_some() { String::new() } else { at.trim().into() }, fingerprint: fp, macs: info.macs, os: info.os, quality: "auto".into(), ..Default::default()
+        };
+        self.keep.change(|d| { d.servers.retain(|x| x.id != s.id); d.servers.push(s.clone()); })?;
+        self.sync();
+        self.hurry(Some(&s.id));
+        Ok(s)
+    }
+
+    pub async fn list(&self, id: &str, path: String) -> Result<Reply> {
+        let (mut w, mut r) = self.conn(id)?.open_bi().await?;
+        send(&mut w, &Open::List { path }).await?;
+        match recv(&mut r).await? { Reply::Error(e) => bail!(e), x => Ok(x) }
+    }
+    fn progress(&self, id: &str, t: u32, name: &str, done: u64, all: u64) { let _ = self.app.emit("vc", json!({ "id": id, "kind": "transfer", "is": { "t": t, "name": name, "done": done, "all": all } })); }
+    pub async fn download(&self, id: &str, path: String, to: std::path::PathBuf, t: u32) -> Result<String> {
+        let name = names::clean(&path).ok_or_else(|| anyhow!("Windows doesn’t allow that file name."))?;
+        let (mut w, mut r) = self.conn(id)?.open_bi().await?;
+        send(&mut w, &Open::Download { path }).await?;
+        let size = match recv(&mut r).await? { Reply::File { size } => size, Reply::Error(e) => bail!(e), _ => bail!("It gave an odd answer.") };
+        let (f, p) = names::create_free(&to, &name)?;
+        let mut f = tokio::fs::File::from_std(f);
+        let r = self.pump(&mut r, &mut f, size, |d| self.progress(id, t, &name, d, size)).await;
+        drop(f);
+        if let Err(e) = r { let _ = std::fs::remove_file(&p); return Err(e) }
+        Ok(p.to_string_lossy().into())
+    }
+    pub async fn upload(&self, id: &str, from: std::path::PathBuf, dir: String, t: u32) -> Result<String> {
+        let mut f = tokio::fs::File::open(&from).await?;
+        let m = f.metadata().await?;
+        let name = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if !m.is_file() { bail!("{name} is a folder. Pack it into one file first.") }
+        let (mut w, mut r) = self.conn(id)?.open_bi().await?;
+        w.set_priority(-5)?;
+        send(&mut w, &Open::Upload { dir, name: name.clone(), size: m.len() }).await?;
+        let sent = self.pump(&mut f, &mut w, m.len(), |d| self.progress(id, t, &name, d, m.len())).await;
+        if sent.is_ok() { w.finish()?; }
+        match tokio::time::timeout(Duration::from_secs(60), recv(&mut r)).await? { Ok(Reply::Saved { path }) => Ok(path), Ok(Reply::Error(e)) => bail!(e), _ => { sent?; bail!("The upload broke off.") } }
+    }
+    async fn pump(&self, r: &mut (impl tokio::io::AsyncRead + Unpin), w: &mut (impl tokio::io::AsyncWrite + Unpin), size: u64, tell: impl Fn(u64)) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut b, mut done, mut said) = (vec![0u8; 256 * 1024], 0u64, Instant::now());
+        tell(0);
+        while done < size {
+            let most = b.len().min((size - done) as usize);
+            let n = r.read(&mut b[..most]).await?;
+            if n == 0 { bail!("The transfer broke off.") }
+            w.write_all(&b[..n]).await?;
+            done += n as u64;
+            if said.elapsed() > Duration::from_millis(150) { tell(done); said = Instant::now(); }
+        }
+        w.flush().await?;
+        tell(size);
+        Ok(())
+    }
+}

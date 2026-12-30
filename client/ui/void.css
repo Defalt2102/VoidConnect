@@ -1,0 +1,11 @@
+/* The black hole, copied from VoidSync's void.css. */
+.void { position: relative; display: block; width: var(--d); height: var(--d); --spin: 7s }
+.void i { position: absolute; border-radius: 50%; display: block }
+.void-glow { inset: -85%; background: radial-gradient(closest-side, color-mix(in srgb, oklch(.58 .25 300) 50%, transparent), color-mix(in srgb, oklch(.58 .25 300) 14%, transparent) 55%, transparent); transition: scale .6s var(--spring) }
+.void-core { inset: 0; background: #000; box-shadow: 0 0 0 calc(var(--d) * .03) oklch(.85 .1 300), 0 0 calc(var(--d) * .28) oklch(.67 .21 300) }
+.void-halo { inset: -24%; background: conic-gradient(from 200deg, #ffb56b, #ffe3c2, oklch(.7 .19 300), oklch(.48 .24 300), #ffb56b); mask: radial-gradient(closest-side, transparent 66%, #000 72%, #0006 88%, transparent); animation: spin var(--spin) linear infinite reverse; opacity: .85 }
+.void-disk { inset: -82%; transform: rotate(-16deg) scaleY(.27); clip-path: inset(-10% -10% 50%) }
+.void-disk::before { content: ''; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(#fff2df, #ffb56b 12%, #d466c9 30%, oklch(.53 .25 300) 48%, #ffb56b 62%, #ffe6c7 70%, oklch(.61 .24 300) 86%, #fff2df); mask: radial-gradient(closest-side, transparent 45%, #000 52%, #000c 74%, transparent 98%); animation: spin var(--spin) linear infinite }
+.void-disk.front { clip-path: inset(50% -10% -10%) }
+@keyframes spin { to { rotate: 1turn } }
+[data-rest] :is(.void-halo, .void-disk::before) { animation-play-state: paused !important }
