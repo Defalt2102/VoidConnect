@@ -67,7 +67,13 @@ Drop files on a server's screen to upload them. In full screen, move the mouse t
 
 ## Build it
 
-Rust and the Microsoft C++ Build Tools are needed.
+On Windows, one script installs what's missing, runs the tests, and puts the receiver and the client setup in **VoidConnect Setup** on the desktop:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+By hand, Rust and the Microsoft C++ Build Tools are needed.
 
 ```powershell
 cargo test --workspace
