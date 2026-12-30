@@ -1,11 +1,22 @@
 //! The part that talks to clients. Runs in the session that has the screen.
 use crate::{capture::{self, Hub}, files, input::{self, Do}, service, store::Store, system, video};
 use anyhow::{bail, Result};
-use std::{net::{Ipv4Addr, SocketAddr}, sync::{mpsc as std_mpsc, Arc}, time::Duration};
+use std::{net::{Ipv4Addr, SocketAddr}, sync::{mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
 use tokio::sync::{mpsc, Semaphore};
 use vc_proto::{net::*, pair, route::*, *};
 
-pub struct Host { pub store: Store, pub hub: Arc<Hub>, pub service: bool, pub info: HostInfo }
+pub struct Host { pub store: Store, pub hub: Arc<Hub>, pub service: bool, pub info: HostInfo, guard: Mutex<Guard> }
+
+/// Own passwords can be weak, so wrong ones make everybody wait, longer each time. Clients that are remembered don't notice.
+#[derive(Default)]
+struct Guard { wrong: u32, until: Option<Instant> }
+impl Guard {
+    fn closed(&self, now: Instant) -> Option<u64> { self.until.filter(|u| *u > now).map(|u| (u - now).as_secs() + 1) }
+    fn failed(&mut self, now: Instant) {
+        self.wrong += 1;
+        if self.wrong >= 5 { self.until = Some(now + Duration::from_secs((30u64 << (self.wrong - 5).min(5)).min(900))); }
+    }
+}
 
 pub async fn run(store: Store, service: bool) -> Result<()> {
     let id = store.identity()?;
@@ -20,7 +31,7 @@ pub async fn run(store: Store, service: bool) -> Result<()> {
             Err(_) => { tries += 1; tokio::time::sleep(Duration::from_millis(250)).await }
         }
     };
-    let host = Arc::new(Host { store, hub: Default::default(), service, info: system::info(service) });
+    let host = Arc::new(Host { store, hub: Default::default(), service, info: system::info(service), guard: Default::default() });
     host.store.log(&format!("Ready as {} on UDP {}", short_id(&id.fingerprint()), cfg.port));
     if let Some((relay, key)) = cfg.relay.clone() { tokio::spawn(sign_in(host.clone(), node.clone(), relay, key)); }
     let doors = Arc::new(Semaphore::new(32));
@@ -72,23 +83,31 @@ async fn sign_in(host: Arc<Host>, node: Node, relay: String, key: String) {
     }
 }
 type Greeted = (quinn::Connection, String, String, quinn::SendStream, quinn::RecvStream);
-/// Lets paired clients in, and new ones who know the open code get paired.
+/// Lets paired clients in, and new ones who know the password get remembered.
 async fn greet(host: &Host, inc: quinn::Incoming) -> Result<Option<Greeted>> {
     let conn = inc.await?;
     let Some(fp) = peer_fingerprint(&conn) else { bail!("no certificate") };
     let (mut w, mut r) = conn.accept_bi().await?;
     match recv_max(&mut r, 1024).await? {
-        Open::Pair { name, proof } => {
-            match host.store.pair(&name, &fp, |code| pair::check(&conn, code, b"client", &proof))? {
-                Some(code) => {
+        Open::Pair { name, proofs } => {
+            let closed = host.guard.lock().unwrap().closed(Instant::now());
+            if let Some(s) = closed {
+                send(&mut w, &Reply::Error(format!("Too many wrong passwords. Try again in {s} seconds."))).await?;
+                let _ = w.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(None);
+            }
+            match host.store.pair(&name, &fp, |k| proofs.iter().take(2).any(|p| pair::check_key(&conn, k, b"client", p)))? {
+                Some(key) => {
+                    *host.guard.lock().unwrap() = Guard::default();
                     host.store.log(&format!("{name} is now paired ({})", &fp[..16]));
-                    send(&mut w, &Reply::Paired { proof: pair::prove(&conn, &code, b"receiver")?, info: host.info.clone() }).await?;
+                    send(&mut w, &Reply::Paired { proof: pair::prove_key(&conn, &key, b"receiver")?, info: host.info.clone() }).await?;
                 }
                 None => {
+                    host.guard.lock().unwrap().failed(Instant::now());
                     host.store.log(&format!("Pairing refused for {}", conn.remote_address()));
-                    // Guessing is hopeless with 80 bits, this only keeps the log quiet.
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    send(&mut w, &Reply::Error("That code is wrong or no longer valid.".into())).await?;
+                    send(&mut w, &Reply::Error("The password is wrong.".into())).await?;
                 }
             }
             let _ = w.finish();
@@ -205,5 +224,20 @@ fn watch(ctl: Arc<video::Ctl>, say: mpsc::UnboundedSender<ServerMsg>, clips: std
             Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guessing_gets_slow() {
+        let (mut g, t) = (Guard::default(), Instant::now());
+        for _ in 0..4 { g.failed(t) }
+        assert!(g.closed(t).is_none(), "a few typos are fine");
+        g.failed(t);
+        assert!(g.closed(t).is_some() && g.closed(t + Duration::from_secs(31)).is_none());
+        for _ in 0..50 { g.failed(t) }
+        assert!(g.closed(t + Duration::from_secs(890)).is_some() && g.closed(t + Duration::from_secs(901)).is_none());
     }
 }

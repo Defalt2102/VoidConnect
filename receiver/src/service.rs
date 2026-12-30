@@ -80,6 +80,7 @@ fn service_main(_: Vec<OsString>) {
 }
 fn work() -> Result<()> {
     let store = Store::open(home().join("data"))?;
+    store.new_password()?;
     let (tx, rx) = mpsc::channel();
     let status = service_control_handler::register(NAME, move |c| match c {
         ServiceControl::Stop | ServiceControl::Shutdown => { let _ = tx.send(()); ServiceControlHandlerResult::NoError }
@@ -144,6 +145,9 @@ fn system32(exe: &str, args: &[&str]) -> Result<()> {
 pub fn installed() -> bool {
     ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).and_then(|m| m.open_service(NAME, ServiceAccess::QUERY_STATUS)).is_ok()
 }
+pub fn running() -> bool {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).and_then(|m| m.open_service(NAME, ServiceAccess::QUERY_STATUS)?.query_status()).is_ok_and(|s| s.current_state == ServiceState::Running)
+}
 pub fn stop() -> Result<()> {
     let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let s = m.open_service(NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?;
@@ -163,11 +167,39 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     system32("icacls.exe", &[&dir.to_string_lossy(), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
 }
+fn exe() -> std::path::PathBuf { home().join("VoidConnect-Receiver.exe") }
+/// Whether this is the installed one and not the setup.
+pub fn is_home() -> bool { std::env::current_exe().is_ok_and(|e| e.to_string_lossy().eq_ignore_ascii_case(&exe().to_string_lossy())) }
+fn shortcut() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("Microsoft\\Windows\\Start Menu\\Programs\\VoidConnect Server.lnk")
+}
+fn make_shortcut() -> Result<()> {
+    use windows::{core::{Interface, HSTRING}, Win32::{System::Com::*, UI::Shell::{IShellLinkW, ShellLink}}};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        l.SetPath(&HSTRING::from(exe().as_os_str()))?;
+        l.SetDescription(w!("Shows the ID and password of this server"))?;
+        l.cast::<IPersistFile>()?.Save(&HSTRING::from(shortcut().as_os_str()), true)?;
+    }
+    Ok(())
+}
 pub fn install(port: u16, relay: bool) -> Result<()> {
-    let exe = home().join("VoidConnect-Receiver.exe");
+    let exe = exe();
     let me = std::env::current_exe()?;
     if installed() { stop()? }
-    if me != exe { std::fs::copy(&me, &exe)?; }
+    if !is_home() {
+        // Its window may still be open. Windows lets a running program be renamed, but not replaced.
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        if exe.exists() { let _ = std::fs::rename(&exe, &old); }
+        if let Err(e) = std::fs::copy(&me, &exe) {
+            let _ = std::fs::rename(&old, &exe);
+            let _ = start();
+            return Err(e.into());
+        }
+        let _ = std::fs::remove_file(&old);
+    }
     let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     if !installed() {
         let s = m.create_service(&ServiceInfo {
@@ -181,6 +213,8 @@ pub fn install(port: u16, relay: bool) -> Result<()> {
     let r = vc_proto::RELAY_SESSIONS;
     let ports = if relay { format!("{port},{},{}-{}", vc_proto::RELAY_PORT, r.start(), r.end()) } else { port.to_string() };
     system32("netsh.exe", &["advfirewall", "firewall", "add", "rule", "name=VoidConnect", "dir=in", "action=allow", "protocol=UDP", &format!("localport={ports}"), &format!("program={}", exe.display())])?;
+    // Handy, but nothing depends on it.
+    let _ = make_shortcut();
     start()
 }
 pub fn uninstall() -> Result<()> {
@@ -189,5 +223,6 @@ pub fn uninstall() -> Result<()> {
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?.open_service(NAME, ServiceAccess::DELETE)?.delete()?;
     }
     let _ = system32("netsh.exe", &["advfirewall", "firewall", "delete", "rule", "name=VoidConnect"]);
+    let _ = std::fs::remove_file(shortcut());
     Ok(())
 }

@@ -13,4 +13,5 @@ rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 sha2 = "0.10"
 hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"

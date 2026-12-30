@@ -4,7 +4,7 @@ mod fleet;
 mod keep;
 mod keys;
 
-use fleet::{Eye, Fleet, Found};
+use fleet::{Eye, Fleet};
 use keep::{Keep, Server, Settings};
 use serde::Deserialize;
 use serde_json::json;
@@ -20,7 +20,7 @@ fn e(x: anyhow::Error) -> String { x.to_string() }
 #[tauri::command]
 fn load(f: F) -> serde_json::Value {
     let d = f.keep.data.lock().unwrap().clone();
-    json!({ "servers": d.servers, "settings": d.settings, "said": f.said(), "version": vc_proto::VERSION })
+    json!({ "servers": d.servers, "settings": d.settings, "said": f.said(), "builtIn": vc_proto::built_in().is_some(), "version": vc_proto::VERSION })
 }
 #[tauri::command]
 fn save_settings(f: F, settings: Settings) -> R<()> {
@@ -41,11 +41,15 @@ fn save_server(f: F, server: Server) -> R<()> {
     Ok(())
 }
 #[tauri::command]
-async fn remove_server(f: F<'_>, id: String) -> R<()> { f.keep.change(|d| d.servers.retain(|s| s.id != id)).map_err(e)?; f.sync(); Ok(()) }
+async fn remove_server(f: F<'_>, id: String) -> R<()> { f.disconnect(&id); f.keep.change(|d| d.servers.retain(|s| s.id != id)).map_err(e) }
 #[tauri::command]
 async fn pair(f: F<'_>, at: String, code: String, name: String, group: String) -> R<Server> { f.pair(&at, &code, &name, &group).await.map_err(e) }
 #[tauri::command]
-async fn found(f: F<'_>) -> R<Vec<Found>> { f.found().await.map_err(e) }
+async fn present(f: F<'_>) -> R<Option<Vec<String>>> { f.present().await.map_err(e) }
+#[tauri::command]
+async fn connect(f: F<'_>, id: String) -> R<()> { f.connect(&id).map_err(e) }
+#[tauri::command]
+async fn disconnect(f: F<'_>, id: String) -> R<()> { f.disconnect(&id); Ok(()) }
 #[tauri::command]
 fn retry(f: F, id: Option<String>) { f.hurry(id.as_deref()) }
 #[tauri::command]
@@ -160,12 +164,11 @@ fn main() {
                 Err(x) => { rfd::MessageDialog::new().set_title("VoidConnect").set_description(x.to_string()).show(); std::process::exit(1) }
             };
             let f = Fleet::new(app.handle().clone(), keep)?;
-            f.sync();
             app.manage(f.clone());
             std::thread::spawn(move || carry(f));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![load, save_settings, save_server, remove_server, pair, found, retry, wake, look, wish, ack, input, act, focus, list, download, upload, choose_files, copy, ready])
+        .invoke_handler(tauri::generate_handler![load, save_settings, save_server, remove_server, pair, present, connect, disconnect, retry, wake, look, wish, ack, input, act, focus, list, download, upload, choose_files, copy, ready])
         .run(tauri::generate_context!())
         .expect("window");
 }

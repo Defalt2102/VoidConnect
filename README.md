@@ -2,38 +2,43 @@
 
 See and control your Windows servers from one window.
 
-- **VoidConnect** is the client. It goes on your laptop.
-- **VoidConnect-Receiver** goes on every server. It runs as a service, so it's there after a restart and shows the sign-in screen too.
-- The **relay** brings both together when they're in different networks. It's built into the receiver, so one of your servers can do it. `voidconnect-relay` is the same thing on its own.
+- **VoidConnect** is the client. It goes on the computers you connect from.
+- **VoidConnect Server** goes on every computer you connect to. It runs as a service, so it's there after a restart and shows the sign-in screen too.
+- The **relay** brings both together when they're in different networks. One of your servers does it on the side. `voidconnect-relay` is the same thing on its own, also for Linux.
 
 ## Set it up
 
-### 1. The first server becomes the relay
+`build.ps1` makes three setups in **VoidConnect Setup** on the desktop. None of them asks anything except the administrator question of Windows.
 
-Take the one with a public address, or where you can open ports. Start `VoidConnect-Receiver.exe`, allow the administrator question, and choose **1**.
+1. **VoidConnect Relay Server Setup** on the server with the public address you gave to `build.ps1`. It becomes a normal server and the meeting point for all others.
+2. **VoidConnect Server Setup** on every other server. No ports have to be opened there.
+3. **VoidConnect Client Setup** on your laptop.
 
-It shows a relay key, an ID and a code. Leave the window open.
-
-If a router or a cloud firewall is in front of the server, open these ports there. The Windows firewall is taken care of.
+If a router or a cloud firewall is in front of the relay, open these ports there. The Windows firewall is taken care of.
 
 | Port | For |
 | --- | --- |
 | UDP 47801 | Relay |
 | UDP 47810 to 48009 | Passing connections on |
 
-### 2. The second server
+## Connect
 
-Start `VoidConnect-Receiver.exe`, choose **2**, and enter the public address of the first server and the relay key. No ports have to be opened here.
+The server shows its ID and password after the setup. You find them again in its start menu under **VoidConnect Server**. Enter both in VoidConnect and press **Connect**. The server then stays in your list, and nothing connects until you choose one. Closing the tab ends the connection.
 
-### 3. The laptop
+A server has two kinds of password, and either one works:
 
-Run the VoidConnect setup. In **Settings**, enter the same relay address and relay key. Then **Add server** with the ID and code of each one.
+- The **changing** one is new after every start of the server, or when you press **New password**.
+- **Your own** is one you set in the server's window. It always works, so use it for servers you need after a restart.
 
-A code works once and for 15 minutes. For a new one, start the receiver on the server again and choose **1**.
+Whoever came in with a password has to enter the new one once it changes. The other password isn't affected.
 
 ### Many servers at once
 
-**Add server**, then **Several at once** shows a command. Run it as administrator on each new server. They appear in the list by themselves, tick them and add them together. The command contains the relay key and the pairing code, so treat it like a password.
+Run this as administrator on each one to set your own password right away:
+
+```powershell
+& '.\VoidConnect Server Setup.exe' install --relay ADDRESS --relay-key KEY --password PASSWORD
+```
 
 ## Shortcuts
 
@@ -52,8 +57,9 @@ Drop files on a server's screen to upload them. In full screen, move the mouse t
 ## How it's protected
 
 - Every connection is encrypted with TLS 1.3 between client and server. The relay passes packets on and can't read them.
-- Both sides recognise each other by their keys. A pairing code only introduces them and is never sent.
-- A paired client can do everything someone at the server's keyboard can. Remove a lost laptop on each server: start the receiver, choose **2**. That ends its connection within seconds.
+- Both sides recognise each other by their keys. A password only introduces them and is never sent. After five wrong ones the server makes everybody who isn't known wait, longer each time.
+- A known client can do everything someone at the server's keyboard can. After losing a laptop, change both passwords on each server. That ends its connection within seconds.
+- The setups contain the key of your relay. It lets someone find your servers, but not get in without a password.
 - Files are read and written with the rights of whoever is signed in on the server.
 - The client's keys are encrypted for your Windows account. The receiver's are in a folder only administrators can open.
 
@@ -62,12 +68,12 @@ Drop files on a server's screen to upload them. In full screen, move the mouse t
 - Everything runs over UDP. Networks that block it, like some hotels and offices, can't connect.
 - It shows the server's own screen, not a Remote Desktop session. Someone connected by Remote Desktop has a separate one.
 - Ctrl+Alt+Del only works if the server's Windows policy "Disable or enable software Secure Attention Sequence" allows it for services.
-- Waking a server needs another one of the same group that's online in the same network.
+- Waking a server needs a connection to another one of the same group in the same network.
 - Sound isn't transferred.
 
 ## Build it
 
-On Windows, one script installs what's missing, runs the tests, and puts the receiver and the client setup in **VoidConnect Setup** on the desktop:
+On Windows, one script installs what's missing, runs the tests, and puts the setups in **VoidConnect Setup** on the desktop. The first time it asks for the public address of your relay:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
@@ -82,5 +88,7 @@ cargo test --workspace
 ```powershell
 cargo build --release --workspace
 ```
+
+Built that way, the relay has to be entered on each side, unless `VOIDCONNECT_RELAY` and `VOIDCONNECT_RELAY_KEY` are set.
 
 The relay also builds on Linux: `cargo build --release -p vc-relay`. It keeps its key in the folder given as its first argument.

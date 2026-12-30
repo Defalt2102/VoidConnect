@@ -1,10 +1,8 @@
-//! One lasting connection per server. An idle one costs a few packets a second, so fifty of them are no problem,
-//! and opening a screen takes no time because the way is already there.
+//! One connection for every server someone chose to connect to, renewed until they close it. Nothing connects by itself.
 use crate::keep::{Keep, Server};
 use anyhow::{anyhow, bail, Result};
-use serde::Serialize;
 use serde_json::json;
-use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tauri::{ipc::{Channel, InvokeResponseBody}, AppHandle, Emitter};
 use tokio::{sync::{mpsc, Notify, Semaphore}, task::JoinHandle};
 use vc_proto::{net::*, pair, route::*, *};
@@ -26,23 +24,27 @@ pub struct Fleet {
     node: Node,
     relay: RelayLink,
     links: Mutex<HashMap<String, Link>>,
+    chosen: Mutex<HashSet<String>>,
     doors: Semaphore,
     /// The server in front, the only one that gets this computer's clipboard.
     pub front: Mutex<Option<String>>,
     pub clip: Mutex<Option<String>>,
 }
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Found { pub ident: String, pub host: String, pub known: bool }
-
 impl Fleet {
     pub fn new(app: AppHandle, keep: Arc<Keep>) -> Result<Arc<Self>> {
         let node = Node::new(&keep.identity, "0.0.0.0:0".parse()?, false)?;
-        Ok(Arc::new(Self { app, keep, node, relay: Default::default(), links: Default::default(), doors: Semaphore::new(12), front: Default::default(), clip: Default::default() }))
+        Ok(Arc::new(Self { app, keep, node, relay: Default::default(), links: Default::default(), chosen: Default::default(), doors: Semaphore::new(12), front: Default::default(), clip: Default::default() }))
     }
-    /// Starts what's new and ends what's gone from the list.
-    pub fn sync(self: &Arc<Self>) {
-        let want: Vec<String> = self.keep.data.lock().unwrap().servers.iter().map(|s| s.id.clone()).collect();
+    pub fn connect(self: &Arc<Self>, id: &str) -> Result<()> {
+        if self.keep.server(id).is_none() { bail!("That server isn’t in the list.") }
+        self.chosen.lock().unwrap().insert(id.into());
+        self.sync();
+        Ok(())
+    }
+    pub fn disconnect(self: &Arc<Self>, id: &str) { self.chosen.lock().unwrap().remove(id); self.sync(); }
+    /// Starts what was chosen and ends the rest.
+    fn sync(self: &Arc<Self>) {
+        let want = self.chosen.lock().unwrap().clone();
         let mut l = self.links.lock().unwrap();
         l.retain(|id, k| { let stay = want.contains(id); if !stay { k.task.abort(); if let Some(c) = &k.live.lock().unwrap().conn { c.close(0u32.into(), b"") } } stay });
         for id in want {
@@ -54,7 +56,7 @@ impl Fleet {
     }
     /// Tries everything that's offline again at once, after a change of settings or when the laptop wakes up.
     pub fn hurry(&self, id: Option<&str>) { for (k, l) in self.links.lock().unwrap().iter() { if id.is_none_or(|i| i == k) { l.hurry.notify_one() } } }
-    fn live(&self, id: &str) -> Result<Arc<Mutex<Live>>> { self.links.lock().unwrap().get(id).map(|l| l.live.clone()).ok_or_else(|| anyhow!("That server isn’t in the list.")) }
+    fn live(&self, id: &str) -> Result<Arc<Mutex<Live>>> { self.links.lock().unwrap().get(id).map(|l| l.live.clone()).ok_or_else(|| anyhow!("You aren’t connected to that server.")) }
     fn conn(&self, id: &str) -> Result<quinn::Connection> { self.live(id)?.lock().unwrap().conn.clone().ok_or_else(|| anyhow!("The server is offline.")) }
     fn say(&self, live: &Mutex<Live>, id: &str, kind: &'static str, what: serde_json::Value) {
         if matches!(kind, "state" | "stats" | "displays" | "info") { live.lock().unwrap().said.insert(kind, what.clone()); }
@@ -79,7 +81,7 @@ impl Fleet {
                     conn.close(0u32.into(), b"");
                     { let mut l = live.lock().unwrap(); l.conn = None; l.tell = None; }
                     if t.elapsed() > Duration::from_secs(10) { wait = 1.0 }
-                    if unpaired { wait = 60.0; anyhow!("This device is no longer paired with it.") } else { e }
+                    if unpaired { wait = 60.0; anyhow!("The password has changed. Enter the new one.") } else { e }
                 }
                 Ok((conn, _)) => { conn.close(0u32.into(), b""); wait = 60.0; anyhow!("Another computer answers there, its key doesn’t match. Pair it again if it was set up anew.") }
                 Err(e) => e,
@@ -182,22 +184,20 @@ impl Fleet {
         if s.macs.is_empty() { bail!("It has to have been online once before it can be woken.") }
         let near: Vec<String> = self.keep.data.lock().unwrap().servers.iter().filter(|o| o.group == s.group && o.id != s.id).map(|o| o.id.clone()).collect();
         let n = near.iter().filter(|o| s.macs.iter().all(|m| self.tell(o, ClientMsg::Wake(m.clone())).is_ok())).count();
-        if n == 0 { bail!("Waking needs another server of the same group that’s online in the same network.") }
+        if n == 0 { bail!("Waking needs a connection to another server of the same group in the same network.") }
         Ok(n)
     }
 
-    pub async fn found(&self) -> Result<Vec<Found>> {
+    /// IDs that are signed in at the relay, to show who could be connected to. None without a relay.
+    pub async fn present(&self) -> Result<Option<Vec<String>>> {
         let s = self.keep.settings();
-        if s.relay.is_empty() { bail!("Set up a relay in the settings first.") }
+        if s.relay.is_empty() { return Ok(None) }
         let RelaySay::List(l) = self.relay.get(&self.node, &s.relay, &s.relay_key).await?.ask(&RelayAsk::List).await? else { bail!("The relay gave an odd answer.") };
-        let known: Vec<String> = self.keep.data.lock().unwrap().servers.iter().map(|s| s.ident.clone()).collect();
-        let mut l: Vec<Found> = l.into_iter().map(|x| Found { known: known.contains(&x.id), ident: x.id, host: x.host }).collect();
-        l.sort_by_cached_key(|x| (x.known, x.host.to_lowercase()));
-        Ok(l)
+        Ok(Some(l.into_iter().map(|x| x.id).collect()))
     }
     /// `at` is an ID or an address.
     pub async fn pair(self: &Arc<Self>, at: &str, code: &str, name: &str, group: &str) -> Result<Server> {
-        if pair::normalize(code).is_none() { bail!("A pairing code has 16 letters and digits.") }
+        if code.trim().is_empty() { bail!("The password is missing.") }
         let ident = as_id(at);
         let (conn, _) = match &ident {
             Some(i) => { if self.keep.settings().relay.is_empty() { bail!("An ID needs a relay. Set one up in the settings, or enter an address.") } self.reach("", i).await? }
@@ -205,13 +205,18 @@ impl Fleet {
         };
         let r = async {
             let fp = peer_fingerprint(&conn).ok_or_else(|| anyhow!("It shows no certificate."))?;
+            // The ID comes from the certificate, so nobody else can answer for it.
+            if ident.as_ref().is_some_and(|i| *i != short_id(&fp)) { bail!("Another computer answers for this ID.") }
             let (mut w, mut r) = conn.open_bi().await?;
-            send(&mut w, &Open::Pair { name: self.keep.settings().device, proof: pair::prove(&conn, code, b"client")? }).await?;
+            let (typed, me) = (code.to_string(), fp.clone());
+            let keys = tokio::task::spawn_blocking(move || pair::keys_of(&typed, &me)).await?;
+            let proofs = keys.iter().map(|k| pair::prove_key(&conn, k, b"client")).collect::<Result<_>>()?;
+            send(&mut w, &Open::Pair { name: self.keep.settings().device, proofs }).await?;
             match tokio::time::timeout(Duration::from_secs(10), recv(&mut r)).await?? {
                 // Without this proof it could be anyone who took the code and said yes.
-                Reply::Paired { proof, info } if pair::check(&conn, code, b"receiver", &proof) => Ok((fp, info)),
+                Reply::Paired { proof, info } if keys.iter().any(|k| pair::check_key(&conn, k, b"receiver", &proof)) => Ok((fp, info)),
                 Reply::Error(e) => bail!(e),
-                _ => bail!("This isn’t the server the code came from."),
+                _ => bail!("This isn’t the server the password belongs to."),
             }
         }.await;
         conn.close(0u32.into(), b"");
@@ -220,9 +225,7 @@ impl Fleet {
             id: fp[..16].into(), name: if name.trim().is_empty() { info.host } else { name.trim().into() }, group: group.trim().into(), ident: short_id(&fp),
             addr: if ident.is_some() { String::new() } else { at.trim().into() }, fingerprint: fp, macs: info.macs, os: info.os, quality: "auto".into(), ..Default::default()
         };
-        self.keep.change(|d| { d.servers.retain(|x| x.id != s.id); d.servers.push(s.clone()); })?;
-        self.sync();
-        self.hurry(Some(&s.id));
+        self.keep.change(|d| { match d.servers.iter_mut().find(|x| x.id == s.id) { Some(x) => { x.fingerprint = s.fingerprint.clone(); if !s.addr.is_empty() { x.addr = s.addr.clone() } } None => d.servers.push(s.clone()) } })?;
         Ok(s)
     }
 

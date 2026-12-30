@@ -38,14 +38,16 @@ const span = s => s < 3600 ? `${Math.floor(s / 60)} min` : s < 86400 ? `${Math.f
 
 // ---------- What we know
 
-let servers = [], settings = {}, version = ''
+let servers = [], settings = {}, version = '', builtIn = false
 /** Per server: state, stats, displays, info, encoder, cursor, screen and what it was last asked for. */
 const live = new Map()
 let view = 'over', open = [], query = '', filesFor = null, real = false, full = false
 const folded = new Set(JSON.parse(localStorage.folded ?? '[]'))
 const byId = id => servers.find(s => s.id === id)
-const of = id => { let l = live.get(id); if (!l) live.set(id, l = { state: { is: 'connecting' }, display: 0, wish: null }); return l }
+const of = id => { let l = live.get(id); if (!l) live.set(id, l = { state: { is: 'unknown' }, display: 0, wish: null }); return l }
+/** Connected, as opposed to only being there. */
 const online = id => of(id).state.is === 'online'
+const there = id => ['ready', 'online'].includes(of(id).state.is)
 const active = () => view === 'over' || view === 'grid' ? null : view
 
 function screenOf(id) {
@@ -88,7 +90,7 @@ function wishes(now) {
   wishing = setTimeout(async () => {
     for (const s of servers) {
       const l = of(s.id), w = wanted(s), k = JSON.stringify(w)
-      if (k === l.wish) continue
+      if (k === (l.wish ?? 'null')) continue
       l.wish = k
       if (w) { screenOf(s.id); await l.ready }
       invoke('wish', { id: s.id, wish: w }).catch(() => { l.wish = undefined })
@@ -177,8 +179,8 @@ function draw() {
   if (t.has('live') && !t.has('stage')) refresh()
 }
 const all = (...x) => dirty('list', 'tabs', 'stage', ...x)
-const words = { online: 'Online', connecting: 'Connecting', offline: 'Offline' }
-const trouble = l => l.state.is === 'offline' && /paired|key doesn/.test(l.state.why ?? '')
+const words = { ready: 'Available', online: 'Connected', connecting: 'Connecting', offline: 'Offline', unknown: 'Not checked' }
+const trouble = l => l.state.is === 'offline' && /password has changed|key doesn/.test(l.state.why ?? '')
 const dot = id => { const l = of(id); return h('span.st.' + (trouble(l) ? 'trouble' : l.state.is), { title: words[l.state.is] }) }
 function matching() {
   const q = query.trim().toLowerCase()
@@ -196,7 +198,7 @@ function drawList() {
   el.replaceChildren(...[...groups(matching())].flatMap(([g, l]) => {
     const shut = folded.has(g) && !query
     return [
-      h('button.ghost.group', { 'aria-expanded': String(!shut), onclick: () => { folded.has(g) ? folded.delete(g) : folded.add(g); localStorage.folded = JSON.stringify([...folded]); dirty('list') } }, icon('chevron-right'), h('span', {}, g), h('span', {}, `${l.filter(s => online(s.id)).length}/${l.length}`)),
+      h('button.ghost.group', { 'aria-expanded': String(!shut), onclick: () => { folded.has(g) ? folded.delete(g) : folded.add(g); localStorage.folded = JSON.stringify([...folded]); dirty('list') } }, icon('chevron-right'), h('span', {}, g), h('span', {}, `${l.filter(s => there(s.id)).length}/${l.length}`)),
       ...shut ? [] : l.map(s => h('button.ghost.srv', { 'aria-current': String(view === s.id), title: of(s.id).state.why, onclick: () => connect(s.id), oncontextmenu: e => { e.preventDefault(); serverMenu(e, s.id) } }, dot(s.id), h('span.nm', {}, s.name), online(s.id) ? h('span.ms', {}, `${of(s.id).state.ms} ms`) : h('span.ms', {}, words[of(s.id).state.is]))),
     ]
   }))
@@ -216,11 +218,12 @@ const watcher = new IntersectionObserver(es => { for (const e of es) e.isInterse
 
 function drawStage() {
   const st = $('#stage'), top = $('.over', st)?.scrollTop ?? 0
-  const had = document.activeElement?.tagName === 'CANVAS'
+  const had = document.activeElement?.tagName === 'CANVAS', typing = partner.contains(document.activeElement) && document.activeElement
   watcher.disconnect(); seen.clear()
   if (view === 'over') {
     st.replaceChildren(servers.length ? overview() : empty())
     if ($('.over')) $('.over').scrollTop = top
+    if (typing) typing.focus({ preventScroll: true })
     st.querySelectorAll('.card').forEach(c => watcher.observe(c))
   } else if (view === 'grid') st.replaceChildren(grid())
   else {
@@ -232,13 +235,30 @@ function drawStage() {
   drawFiles()
   refresh(); wishes()
 }
+/** Made once, so what's typed survives when the page is drawn anew. */
+const partner = (() => {
+  const err = h('p.error', { role: 'alert' }), go = h('button.main', { type: 'submit' }, 'Connect')
+  const at = h('input', { name: 'at', placeholder: 'ABCDE-FGHJK', autocomplete: 'off', spellcheck: 'false', required: true }), pw = h('input', { name: 'password', type: 'password', autocomplete: 'off', spellcheck: 'false' })
+  const bare = x => x.toUpperCase().replace(/[^A-Z0-9]/g, '')
+  return h('form.block.partner', { onsubmit: async e => {
+    e.preventDefault(); err.textContent = ''; go.disabled = true; go.textContent = 'Connecting'
+    try {
+      const known = servers.find(s => bare(s.ident) === bare(at.value) || s.addr && s.addr === at.value.trim())
+      if (!pw.value.trim() && !known) throw 'The first time, a server needs its password.'
+      const s = pw.value.trim() ? await invoke('pair', { at: at.value, code: pw.value, name: '', group: '' }) : known
+      await reload(); at.value = pw.value = ''; connect(s.id)
+    } catch (x) { err.textContent = String(x) }
+    go.disabled = false; go.textContent = 'Connect'
+  } }, h('h2', {}, 'Connect to a server'), h('div.fields', {}, h('label', {}, 'ID', at), h('label', {}, 'Password', pw), go), err,
+    h('p.hint', {}, 'The server shows both in its app, “VoidConnect Server”. Either the changing password or its own one works. After that it stays in your list.'))
+})()
 function empty() {
-  return h('div.empty', {}, h('div.nebula'), hole(), h('h2', {}, 'Nothing in orbit yet'), h('p', {}, 'Install the receiver on a server. It shows an ID and a code. Enter both here and the server stays connected.'), h('button.main', { style: 'height: 44px; border-radius: 13px; padding: 0 20px', onclick: () => addServer() }, icon('plus'), 'Add server'))
+  return h('div.empty', {}, h('div.nebula'), hole(), h('h2', {}, 'Nothing in orbit yet'), h('p', {}, 'Run the server setup on a server. It shows an ID and a password.'), partner)
 }
 function overview() {
-  const list = matching(), up = servers.filter(s => online(s.id)).length
-  return h('div.over', {},
-    h('header.top', {}, h('h2', {}, 'Your servers'), h('span.chip', { id: 'count' }, `${up} of ${servers.length} online`)),
+  const list = matching(), up = servers.filter(s => there(s.id)).length
+  return h('div.over', {}, partner,
+    h('header.top', {}, h('h2', {}, 'Your servers'), h('span.chip', { id: 'count' }, `${up} of ${servers.length} available`)),
     [...groups(list)].map(([g, l]) => [h('h3', {}, g), h('div.cards', {}, l.map(card))]),
     !list.length && h('p.dim', {}, 'No server matches that.'))
 }
@@ -255,7 +275,7 @@ function meter(row, name, v, text) {
 function wayText(l) { return `${l.state.ms} ms ${l.state.direct ? 'direct' : 'via relay'}` }
 /** Fills in what changes all the time, without building everything anew. */
 function refresh() {
-  const c = $('#count'); if (c) c.textContent = `${servers.filter(s => online(s.id)).length} of ${servers.length} online`
+  const c = $('#count'); if (c) c.textContent = `${servers.filter(s => there(s.id)).length} of ${servers.length} available`
   for (const el of document.querySelectorAll('.card')) {
     const s = byId(el.dataset.id); if (!s) continue
     const l = of(s.id), on = online(s.id), pic = settings.previews && l.screen?.shown && on
@@ -263,7 +283,7 @@ function refresh() {
     if (pic && l.screen.canvas.parentNode !== place) place.prepend(l.screen.canvas)
     if (!pic && l.screen?.canvas.parentNode === place) l.screen.canvas.remove()
     why.hidden = pic; why.style.display = pic ? 'none' : ''
-    if (!pic) why.replaceChildren(icon(on ? 'monitor' : 'wifi-off'), h('span', {}, on ? (settings.previews ? 'Waiting for the picture' : 'Ready') : l.state.is === 'connecting' ? 'Connecting' : l.state.why || 'Offline'))
+    if (!pic) why.replaceChildren(icon(l.state.is === 'offline' ? 'wifi-off' : 'monitor'), h('span', {}, on ? (settings.previews ? 'Waiting for the picture' : 'Connected') : l.state.why || { ready: 'Click to connect', connecting: 'Connecting', unknown: 'Click to connect' }[l.state.is] || 'Offline'))
     $('.state', el).replaceChildren(dot(s.id), h('span', {}, words[l.state.is]), h('span.cut', {}, on ? wayText(l) : s.addr || s.ident))
     const [cpu, mem] = [$('.cpu', el), $('.mem', el)], x = on && l.stats
     cpu.hidden = mem.hidden = !x; cpu.style.display = mem.style.display = x ? '' : 'none'
@@ -279,7 +299,7 @@ function waiting(hold, id, big) {
   const text = online(id) ? 'Waiting for the picture' : l.state.is === 'connecting' ? 'Connecting' : l.state.why || 'The server is offline.'
   if (w?.dataset.text === text) return
   w?.remove()
-  hold.append(h('div.wait', { 'data-text': text }, big && hole(), big && h('h2', {}, byId(id)?.name ?? ''), h('p', {}, text), big && l.state.is === 'offline' && h('div', { style: 'display: flex; gap: 8px' }, h('button', { onclick: () => invoke('retry', { id }) }, icon('refresh-cw'), 'Try now'), byId(id)?.macs?.length ? h('button', { onclick: () => wake(id) }, icon('zap'), 'Wake it') : null)))
+  hold.append(h('div.wait', { 'data-text': text }, big && hole(), big && h('h2', {}, byId(id)?.name ?? ''), h('p', {}, text), big && l.state.is === 'offline' && h('div', { style: 'display: flex; gap: 8px' }, trouble(l) && h('button.main', { onclick: () => { const s = byId(id); shut(id); ask(s.ident || s.addr) } }, 'Enter password'), h('button', { onclick: () => invoke('retry', { id }) }, icon('refresh-cw'), 'Try now'), byId(id)?.macs?.length ? h('button', { onclick: () => wake(id) }, icon('zap'), 'Wake it') : null)))
 }
 function session(id) {
   const c = screenOf(id).canvas, l = of(id)
@@ -333,7 +353,22 @@ function cursor(id) {
 
 // ---------- Going places
 
-function connect(id) { if (!open.includes(id)) open.push(id); show(id) }
+async function connect(id) {
+  if (open.includes(id)) return show(id)
+  open.push(id)
+  of(id).state = { is: 'connecting' }
+  try { await invoke('connect', { id }) } catch (e) { open = open.filter(x => x !== id); of(id).state = { is: 'unknown' }; toast(e); return all() }
+  show(id)
+}
+/** Closing the tab ends the connection. */
+function leave(id) {
+  const l = of(id)
+  l.screen?.stop(); l.screen?.canvas.remove()
+  for (const k of ['screen', 'ready', 'stats', 'cursor', 'encoder']) delete l[k]
+  l.wish = null; l.display = 0; l.state = { is: 'ready' }
+  if (filesFor?.id === id) filesFor = null
+  void invoke('disconnect', { id }).then(present)
+}
 function show(v) {
   if (view === v) { if (active()) of(v).screen?.canvas.focus(); return }
   if (active()) letGo(active())
@@ -345,16 +380,33 @@ function show(v) {
 }
 function shut(id) {
   const i = open.indexOf(id)
+  if (i < 0) return
   open = open.filter(x => x !== id)
   if (view === id) show(open[i] ?? open[i - 1] ?? 'over')
   else if (view === 'grid' && open.length < 2) show(open[0] ?? 'over')
   else all()
+  leave(id)
 }
 async function fullscreen() {
   full = !full && !!active()
   document.body.classList.toggle('full', full)
   await win.setFullscreen(full)
   if (active()) { $('#stage').replaceChildren(); dirty('stage') }
+}
+/** Asks the relay who's there. That connects to nobody. */
+let asking = false
+async function present() {
+  if (asking) return
+  asking = true
+  const all = await invoke('present').catch(() => null)
+  asking = false
+  let news = false
+  for (const s of servers) {
+    if (open.includes(s.id)) continue
+    const l = of(s.id), is = !all ? 'unknown' : all.includes(s.ident) ? 'ready' : s.addr ? 'unknown' : 'offline'
+    if (l.state.is !== is) { l.state = { is }; news = true }
+  }
+  if (news) dirty('list', 'tabs', 'live')
 }
 async function saveServer(s) { await run(invoke('save_server', { server: s })); all() }
 const wake = id => run(invoke('wake', { id }).then(n => toast(n === 1 ? 'One neighbour sent the wake-up call.' : `${n} neighbours sent the wake-up call.`)))
@@ -380,12 +432,13 @@ addEventListener('pointerdown', e => { if (!e.target.closest?.('.menu')) closeMe
 function serverMenu(e, id) {
   const s = byId(id), on = online(id)
   menu(e, [
-    { icon: 'monitor', name: 'Open', do: () => connect(id) },
+    { icon: 'monitor', name: open.includes(id) ? 'Open' : 'Connect', do: () => connect(id) },
+    open.includes(id) && { icon: 'x', name: 'Disconnect', stay: true, do: () => shut(id) },
     on && { icon: 'folder', name: 'Files', stay: true, do: () => { connect(id); files(id) } },
     { icon: 'star', name: s.starred ? 'Remove the star' : 'Star', do: () => { s.starred = !s.starred; saveServer(s) } },
     '-',
-    !on && { icon: 'refresh-cw', name: 'Try now', do: () => invoke('retry', { id }) },
-    !on && s.macs.length && { icon: 'zap', name: 'Wake it', do: () => wake(id) },
+    !on && open.includes(id) && { icon: 'refresh-cw', name: 'Try now', do: () => invoke('retry', { id }) },
+    !there(id) && s.macs.length && { icon: 'zap', name: 'Wake it', do: () => wake(id) },
     on && { icon: 'lock', name: 'Lock', do: () => act(id, 'lock') },
     on && { icon: 'power', name: 'Restart', bad: true, stay: true, do: () => restart(id) },
     { icon: 'copy', name: 'Copy the ID', do: () => run(invoke('copy', { text: s.ident }).then(() => toast('The ID is in the clipboard.'))) },
@@ -439,50 +492,10 @@ function form(title, body, button, save, left) {
 const field = (name, label, value = '', more = {}, hint) => h('label', {}, label, h('input', { name, value, autocomplete: 'off', spellcheck: 'false', ...more }), hint && h('span.hint', {}, hint))
 const groupList = () => h('datalist', { id: 'groups' }, [...new Set(servers.map(s => s.group).filter(Boolean))].map(g => h('option', { value: g })))
 
-function addServer() {
-  const body = h('div', { style: 'display: grid; gap: 14px' }), code = v => field('code', 'Code', v, { placeholder: 'XXXX-XXXX-XXXX-XXXX' })
-  const group = () => h('label', {}, 'Group', h('input', { name: 'group', placeholder: 'Optional', list: 'groups', autocomplete: 'off' }), groupList())
-  let mode = 'one', found = []
-  const many = h('div.picks', {}, h('p.hint', {}, 'Asking the relay'))
-  const seg = h('div.seg', {}, [['one', 'One server'], ['many', 'Several at once']].map(([m, t]) => h('button', { type: 'button', 'data-m': m, onclick: () => set(m) }, t)))
-  function set(m) {
-    mode = m
-    const old = body.parentNode?.querySelector('.error'); if (old) old.textContent = ''
-    seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === m)))
-    if (m === 'one') body.replaceChildren(seg, field('at', 'ID or address', '', { placeholder: 'ABCDE-FGHJK or server.example.com', required: true, autofocus: true }), code(''), h('div.two', {}, field('name', 'Name', '', { placeholder: 'Same as the computer' }), group()))
-    else {
-      const c = body.dataset.code ??= newCode()
-      body.replaceChildren(seg, h('label', {}, 'Run this on each new server, as administrator', h('code', { style: 'font-weight: 400' }, `.\\VoidConnect-Receiver.exe install --relay ${settings.relay || 'ADDRESS'} --relay-key ${settings.relayKey || 'KEY'} --code ${c}`), h('span', { style: 'display: flex; gap: 8px; align-items: center' }, h('button', { type: 'button', onclick: () => run(invoke('copy', { text: $('code', body).textContent }).then(() => toast('The command is in the clipboard.'))) }, icon('copy'), 'Copy'), h('span.hint', {}, 'The code works once on each server, for 24 hours. Keep the command to yourself.'))), h('div', {}, h('span', { style: 'font-size: 13.5px; font-weight: 550' }, 'At your relay now'), many), group())
-      void look()
-    }
-  }
-  async function look() {
-    if (mode !== 'many' || !d?.isConnected) return
-    try {
-      const on = new Set([...many.querySelectorAll('input:checked')].map(i => i.value)), old = new Set(found.map(x => x.ident))
-      found = (await invoke('found')).filter(x => !x.known)
-      many.replaceChildren(...found.length ? found.map(x => h('label', {}, h('input', { type: 'checkbox', value: x.ident, checked: !old.has(x.ident) || on.has(x.ident) }), x.host, h('span.hint', {}, x.ident))) : [h('p.hint', {}, 'No new server there yet. It shows up here by itself.')])
-    } catch (e) { many.replaceChildren(h('p.hint', {}, String(e))) }
-    setTimeout(look, 3000)
-  }
-  const { d } = form('Add server', body, 'Add', async f => {
-    const g = f.group.value
-    if (mode === 'one') { const s = await invoke('pair', { at: f.at.value, code: f.code.value, name: f.name?.value ?? '', group: g }); await reload(); toast(`${s.name} is added.`); return }
-    const pick = [...many.querySelectorAll('input:checked')].map(i => i.value), bad = []
-    if (!pick.length) throw 'Choose at least one server.'
-    for (const at of pick) await invoke('pair', { at, code: body.dataset.code, name: '', group: g }).catch(e => bad.push(`${found.find(x => x.ident === at)?.host}: ${e}`))
-    await reload()
-    if (bad.length) throw bad.slice(0, 3).join(' ') + (bad.length > 3 ? ` And ${bad.length - 3} more.` : '')
-    toast(pick.length === 1 ? 'One server is added.' : `${pick.length} servers are added.`)
-  })
-  set('one'); $('input', body).focus()
-}
-/** 80 random bits in the same letters that the receiver uses. */
-function newCode() { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; return [...crypto.getRandomValues(new Uint8Array(16))].map(b => a[b % 32]).join('').replace(/(.{4})(?!$)/g, '$1-') }
 function editServer(s) {
   form('Edit server', [field('name', 'Name', s.name, { required: true }), h('label', {}, 'Group', h('input', { name: 'group', value: s.group, list: 'groups', autocomplete: 'off' }), groupList()), field('addr', 'Address', s.addr, { placeholder: 'Only through the relay' }, 'If it has a public address, it’s tried before the relay.'), h('label', {}, 'Note', h('textarea', { name: 'note' }, s.note)), h('p.hint', {}, `ID ${s.ident}`)],
     'Save', async f => { const e = f.elements; await invoke('save_server', { server: { ...s, name: e.name.value.trim(), group: e.group.value.trim(), addr: e.addr.value.trim(), note: e.note.value } }); await reload() },
-    close => h('button.ghost.bad', { type: 'button', onclick: () => { close(); confirm('Remove this server?', `${s.name} disappears from the list. To add it again you need a new code from the server.`, 'Remove', async () => { shut(s.id); await invoke('remove_server', { id: s.id }); live.delete(s.id); await reload() }) } }, 'Remove'))
+    close => h('button.ghost.bad', { type: 'button', onclick: () => { close(); confirm('Remove this server?', `${s.name} disappears from the list. To add it again you need its password.`, 'Remove', async () => { shut(s.id); await invoke('remove_server', { id: s.id }); live.delete(s.id); await reload() }) } }, 'Remove'))
 }
 function confirm(title, text, button, go) { const { go: b } = form(title, h('p.dim', {}, text), button, go); b.classList.remove('main'); b.classList.add('bad') }
 const restart = id => confirm('Restart this server?', `${byId(id).name} restarts now. Unsaved work on it is lost.`, 'Restart', () => invoke('act', { id, what: 'restart' }))
@@ -491,10 +504,10 @@ function openSettings() {
   let theme = settings.theme
   const seg = h('div.seg', {}, [['dark', 'Dark'], ['light', 'Light'], ['system', 'Like Windows']].map(([v, t]) => h('button', { type: 'button', 'aria-pressed': String(theme === v), onclick: e => { theme = v; [...seg.children].forEach(b => b.setAttribute('aria-pressed', String(b === e.currentTarget))); look(v) } }, t)))
   const { d } = form('Settings', [
-    h('div.two', {}, field('relay', 'Relay', settings.relay, { placeholder: 'relay.example.com' }), field('relayKey', 'Relay key', settings.relayKey, { type: 'password' })),
+    h('div.two', {}, field('relay', 'Relay', settings.relay, { placeholder: builtIn ? 'Built in' : 'relay.example.com' }), field('relayKey', 'Relay key', settings.relayKey, { type: 'password', placeholder: builtIn ? 'Built in' : '' })),
     h('p.hint', {}, 'The relay helps to find servers in other networks. It never sees what’s on the screen.'),
     field('device', 'Name of this device', settings.device, { required: true, maxLength: 60 }), seg,
-    sw('previews', 'Live previews', 'Small pictures in the overview, one per second'), sw('clipboard', 'Shared clipboard', 'Text only, and only with the server in front'), sw('systemKeys', 'Pass on Windows keys', 'Alt+Tab and the Windows key go to the server'),
+    sw('previews', 'Live previews', 'Small pictures of connected servers in the overview'), sw('clipboard', 'Shared clipboard', 'Text only, and only with the server in front'), sw('systemKeys', 'Pass on Windows keys', 'Alt+Tab and the Windows key go to the server'),
     h('p.hint', {}, `VoidConnect ${version}`),
   ], 'Save', async f => { const e = f.elements; await invoke('save_settings', { settings: { relay: e.relay.value.trim(), relayKey: e.relayKey.value.trim(), device: e.device.value.trim(), theme, previews: e.previews.checked, clipboard: e.clipboard.checked, systemKeys: e.systemKeys.checked } }); await reload() })
   d.addEventListener('close', () => look(settings.theme))
@@ -505,7 +518,7 @@ function jump() {
   let at = 0, l = []
   const fill = () => {
     const w = inp.value.toLowerCase().split(/\s+/).filter(Boolean)
-    l = servers.filter(s => w.every(x => `${s.name} ${s.group} ${s.note} ${s.addr}`.toLowerCase().includes(x))).sort((a, b) => open.includes(b.id) - open.includes(a.id) || online(b.id) - online(a.id) || a.name.localeCompare(b.name)).slice(0, 30)
+    l = servers.filter(s => w.every(x => `${s.name} ${s.group} ${s.note} ${s.addr}`.toLowerCase().includes(x))).sort((a, b) => open.includes(b.id) - open.includes(a.id) || there(b.id) - there(a.id) || a.name.localeCompare(b.name)).slice(0, 30)
     at = Math.min(at, Math.max(l.length - 1, 0))
     hits.replaceChildren(...l.length ? l.map((s, i) => h('button.srv' + (i === at ? '.on' : ''), { type: 'button', onclick: () => pick(i) }, dot(s.id), h('span.nm', {}, s.name), h('span.ms', {}, s.group))) : [h('p.hint', { style: 'padding: 10px' }, 'No server matches that.')])
     hits.children[at]?.scrollIntoView?.({ block: 'nearest' })
@@ -564,13 +577,15 @@ async function upload(id, paths) {
 const look = t => { document.documentElement.dataset.theme = t === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : t }
 async function reload() {
   const d = await invoke('load')
-  servers = d.servers; settings = d.settings; version = d.version
+  servers = d.servers; settings = d.settings; version = d.version; builtIn = d.builtIn
   for (const [id, said] of Object.entries(d.said)) Object.assign(of(id), said)
   open = open.filter(byId)
-  look(settings.theme); all()
+  look(settings.theme); all(); void present()
 }
 listen('vc', ({ payload: { id, kind, is } }) => {
   if (kind === 'transfer') { const m = moves.get(is.t); if (m) { Object.assign(m, is); drawMoves() } return }
+  // A last word from a connection that was just closed.
+  if (!open.includes(id)) return
   const l = of(id)
   if (kind === 'notice') { toast(`${byId(id)?.name}: ${is}`); return }
   const was = l.state.is
@@ -586,7 +601,13 @@ listen('vc', ({ payload: { id, kind, is } }) => {
 listen('tauri://drag-enter', () => $('.panel')?.classList.add('over-drop'))
 listen('tauri://drag-leave', () => $('.panel')?.classList.remove('over-drop'))
 listen('tauri://drag-drop', ({ payload }) => { $('.panel')?.classList.remove('over-drop'); if (active() && online(active())) void upload(active(), payload.paths) })
-$('#add').onclick = addServer
+/** Goes to the form, with the ID filled in if it's known. */
+function ask(at = '') {
+  if (at) $('[name=at]', partner).value = at
+  show('over')
+  requestAnimationFrame(() => requestAnimationFrame(() => { $('.over')?.scrollTo(0, 0); $(at ? '[name=password]' : '[name=at]', partner).focus() }))
+}
+$('#add').onclick = () => ask()
 $('#open-settings').onclick = openSettings
 $('#find').oninput = e => { query = e.target.value; dirty('list'); if (view === 'over') dirty('stage') }
 addEventListener('keydown', e => {
@@ -596,11 +617,12 @@ addEventListener('keydown', e => {
 })
 addEventListener('contextmenu', e => { if (!e.target.closest?.('input, textarea, code')) e.preventDefault() })
 addEventListener('blur', () => { if (active()) letGo(active()) })
-addEventListener('online', () => invoke('retry', { id: null }))
+addEventListener('online', () => { void invoke('retry', { id: null }); void present() })
+setInterval(() => { if (!document.hidden) void present() }, 10000)
 addEventListener('resize', () => wishes())
 const rest = () => { document.documentElement.toggleAttribute('data-rest', document.hidden || !document.hasFocus()) }
 for (const e of ['focus', 'blur']) addEventListener(e, rest)
-document.addEventListener('visibilitychange', () => { rest(); wishes() })
+document.addEventListener('visibilitychange', () => { rest(); wishes(); if (!document.hidden) void present() })
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => look(settings.theme))
 let dots
 addEventListener('pointermove', e => { if (!dots && !active()) dots = requestAnimationFrame(() => { dots = 0; const c = $('.canvas i'); c.style.setProperty('--mx', `${e.clientX}px`); c.style.setProperty('--my', `${e.clientY}px`) }) }, { passive: true })

@@ -1,24 +1,36 @@
-//! What the receiver keeps: its identity, settings, who is paired, and the open pairing code.
+//! What the receiver keeps: its identity, settings, who is paired, and its password.
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{path::{Path, PathBuf}, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 use vc_proto::{net::Identity, pair};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct Config {
     pub port: u16,
     /// Address and key of the relay this receiver signs in at.
     pub relay: Option<(String, String)>,
     /// The key when this machine runs the relay.
     pub relay_here: Option<String>,
+    /// The changing one: new at every start of the service and whenever someone asks for it.
+    pub password: String,
+    /// Key of the one set by hand, which always works. The password itself isn't kept.
+    pub own: Option<String>,
 }
 impl Default for Config {
-    fn default() -> Self { Self { port: vc_proto::DEFAULT_PORT, relay: None, relay_here: None } }
+    fn default() -> Self { Self { port: vc_proto::DEFAULT_PORT, relay: None, relay_here: None, password: String::new(), own: None } }
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Paired { pub name: String, pub fingerprint: String, pub since: u64 }
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Code { pub code: String, pub until: u64 }
+pub struct Paired {
+    pub name: String,
+    pub fingerprint: String,
+    pub since: u64,
+    /// Which password let it in. Once that one has changed, it has to enter the new one.
+    #[serde(default)]
+    pub by: String,
+}
+fn hex(b: &[u8]) -> String { b.iter().map(|b| format!("{b:02x}")).collect() }
+fn tag(key: &[u8]) -> String { vc_proto::net::fingerprint(key)[..16].into() }
 
 pub struct Store { pub dir: PathBuf, lock: Mutex<()> }
 
@@ -55,7 +67,19 @@ impl Store {
     }
     pub fn config(&self) -> Config { self.read("config.json").unwrap_or_default() }
     pub fn set_config(&self, c: &Config) -> Result<()> { self.write("config.json", &serde_json::to_vec_pretty(c)?) }
-    pub fn paired(&self) -> Vec<Paired> { self.read("paired.json").unwrap_or_default() }
+    /// Whoever may come in without a password right now.
+    pub fn paired(&self) -> Vec<Paired> {
+        let good: Vec<String> = self.keys().iter().map(|k| tag(k)).collect();
+        let mut all: Vec<Paired> = self.read("paired.json").unwrap_or_default();
+        all.retain(|p| good.contains(&p.by));
+        all
+    }
+    /// Of the changing password and of the own one, if there is one.
+    fn keys(&self) -> Vec<Vec<u8>> {
+        let c = self.config();
+        let own = c.own.map(|o| (0..o.len() / 2).filter_map(|i| u8::from_str_radix(o.get(i * 2..i * 2 + 2)?, 16).ok()).collect::<Vec<u8>>()).filter(|k| k.len() == 32);
+        pair::key_of_code(&c.password).into_iter().chain(own).collect()
+    }
     pub fn is_paired(&self, fp: &str) -> bool { self.paired().iter().any(|p| p.fingerprint == fp) }
     pub fn unpair(&self, i: usize) -> Result<Option<Paired>> {
         let _l = self.lock.lock().unwrap();
@@ -65,23 +89,37 @@ impl Store {
         self.write("paired.json", &serde_json::to_vec_pretty(&all)?)?;
         Ok(Some(gone))
     }
-    pub fn open_code(&self, code: Option<String>, secs: u64) -> Result<String> {
-        let code = code.unwrap_or_else(pair::new_code);
-        anyhow::ensure!(pair::normalize(&code).is_some(), "“{code}” is not a pairing code.");
-        self.write("code.json", &serde_json::to_vec(&Code { code: code.clone(), until: now() + secs })?)?;
-        Ok(code)
+    /// The password, made on first use.
+    pub fn password(&self) -> Result<String> {
+        let mut c = self.config();
+        if pair::normalize(&c.password).is_none() { c.password = pair::new_password(); self.set_config(&c)?; }
+        Ok(c.password)
     }
-    /// Remembers the client if `proven` says yes to the open code, which then stops working.
-    pub fn pair(&self, name: &str, fp: &str, proven: impl Fn(&str) -> bool) -> Result<Option<String>> {
+    pub fn new_password(&self) -> Result<String> {
         let _l = self.lock.lock().unwrap();
-        let Some(c) = self.read::<Code>("code.json").filter(|c| c.until > now()) else { return Ok(None) };
-        if !proven(&c.code) { return Ok(None) }
+        let mut c = self.config();
+        c.password = pair::new_password();
+        self.set_config(&c)?;
+        Ok(c.password)
+    }
+    /// The password that always works. None removes it.
+    pub fn set_own(&self, password: Option<&str>) -> Result<()> {
+        let own = match password.map(str::trim) {
+            Some(p) => { anyhow::ensure!(p.chars().count() >= 8, "Your own password needs at least 8 characters."); Some(hex(&pair::key_of_own(p, &self.identity()?.fingerprint()))) }
+            None => None,
+        };
+        let _l = self.lock.lock().unwrap();
+        self.set_config(&Config { own, ..self.config() })
+    }
+    /// Remembers the client if `proven` says yes to one of the keys, and returns that one.
+    pub fn pair(&self, name: &str, fp: &str, proven: impl Fn(&[u8]) -> bool) -> Result<Option<Vec<u8>>> {
+        let _l = self.lock.lock().unwrap();
+        let Some(key) = self.keys().into_iter().find(|k| proven(k)) else { return Ok(None) };
         let mut all = self.paired();
         all.retain(|p| p.fingerprint != fp);
-        all.push(Paired { name: name.chars().filter(|c| !c.is_control()).take(64).collect(), fingerprint: fp.into(), since: now() });
+        all.push(Paired { name: name.chars().filter(|c| !c.is_control()).take(64).collect(), fingerprint: fp.into(), since: now(), by: tag(&key) });
         self.write("paired.json", &serde_json::to_vec_pretty(&all)?)?;
-        std::fs::remove_file(self.dir.join("code.json"))?;
-        Ok(Some(c.code))
+        Ok(Some(key))
     }
     pub fn log(&self, line: &str) {
         use std::io::Write;
@@ -112,19 +150,30 @@ mod tests {
     #[test]
     fn dates() { assert_eq!(date(0), "1970-01-01"); assert_eq!(date(20817), "2026-12-30"); }
     #[test]
-    fn code_works_once() {
+    fn passwords() {
         let d = std::env::temp_dir().join(format!("vc-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
         let s = Store::open(&d).unwrap();
-        let c = s.open_code(None, 60).unwrap();
-        assert!(s.pair("a", "fp", |x| x == "wrong").unwrap().is_none());
-        assert!(!s.is_paired("fp"));
-        assert!(s.pair("a", "fp", |x| x == c).unwrap().is_some());
-        assert!(s.is_paired("fp"));
-        assert!(s.pair("b", "fp2", |x| x == c).unwrap().is_none(), "the code worked twice");
-        s.open_code(Some(c.clone()), 0).unwrap();
-        assert!(s.pair("b", "fp2", |x| x == c).unwrap().is_none(), "an old code worked");
-        s.unpair(0).unwrap();
-        assert!(!s.is_paired("fp"));
+        assert!(s.pair("a", "a", |_| true).unwrap().is_none(), "someone got in before there was a password");
+        // Settings from before there were passwords stay as they are.
+        std::fs::write(d.join("config.json"), r#"{"port":47999,"relay":null,"relay_here":null}"#).unwrap();
+        let p = s.password().unwrap();
+        assert_eq!((s.password().unwrap(), s.config().port), (p.clone(), 47999));
+        let me = s.identity().unwrap().fingerprint();
+        let enter = |who: &str, typed: &str| { let k = pair::keys_of(typed, &me); s.pair(who, who, |x| k.iter().any(|k| k == x)).unwrap().is_some() };
+        assert!(!enter("a", "wrong") && !s.is_paired("a"));
+        assert!(enter("a", &p.to_lowercase().replace('-', " ")) && s.is_paired("a"));
+        assert!(s.set_own(Some("short")).is_err());
+        s.set_own(Some("Mein Passwort ü1")).unwrap();
+        assert!(!std::fs::read_to_string(d.join("config.json")).unwrap().contains("Passwort"), "it's readable in the file");
+        assert!(!enter("b", "mein passwort ü1") && enter("b", "Mein Passwort ü1") && s.is_paired("b"));
+        // A change only affects those who came in with that one.
+        s.new_password().unwrap();
+        assert!(!s.is_paired("a") && s.is_paired("b") && !enter("a", &p) && enter("c", "Mein Passwort ü1"));
+        s.set_own(Some("something else")).unwrap();
+        assert!(!s.is_paired("b") && !enter("b", "Mein Passwort ü1") && enter("b", "something else"));
+        s.set_own(None).unwrap();
+        assert!(!s.is_paired("b") && !enter("b", "something else"));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

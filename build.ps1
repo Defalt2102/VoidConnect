@@ -1,7 +1,9 @@
 # Installs everything VoidConnect needs, then tests and builds it.
 # Run it as your normal user. Windows asks for administrator rights only if Git or the C++ tools are missing.
-#   powershell -ExecutionPolicy Bypass -File build.ps1 [-SkipTests] [-Folder PATH]
+#   powershell -ExecutionPolicy Bypass -File build.ps1 [-Relay ADDRESS] [-SkipTests] [-Folder PATH]
+# The relay is the one computer with a public address that brings all others together. It's asked for once and remembered.
 param(
+    [string]$Relay = '',
     [string]$Folder = (Join-Path $HOME 'VoidConnect'),
     [string]$Out = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'VoidConnect Setup'),
     [switch]$SkipTests
@@ -47,6 +49,30 @@ function Test-Cpp {
     [bool](Find-VS '*' @('-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64')) -and (Test-Path $sdk)
 }
 
+# Address and key go into the setups, so nobody has to enter them. The key is made once: a new one would lock out what's installed.
+function Get-Relay {
+    Step 'Relay'
+    $file = Join-Path $env:LOCALAPPDATA 'VoidConnect-build\relay.json'
+    $known = if (Test-Path $file) { Get-Content $file -Raw | ConvertFrom-Json }
+    $address = "$Relay".Trim()
+    if (-not $address -and $known) { $address = $known.address }
+    while ($address -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d+)?$') {
+        if ($address) { Write-Host "$address is not an address." }
+        $address = (Read-Host 'Public address of the server that brings the others together, like relay.example.com or 203.0.113.7').Trim()
+    }
+    $key = if ($known) { $known.key } else {
+        $letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+        $bytes = New-Object byte[] 16
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $random.GetBytes($bytes)
+        ((0..3 | ForEach-Object { $i = $_ * 4; -join ($bytes[$i..($i + 3)] | ForEach-Object { $letters[$_ % 32] }) }) -join '-')
+    }
+    New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+    @{ address = $address; key = $key } | ConvertTo-Json | Set-Content $file -Encoding ASCII
+    $env:VOIDCONNECT_RELAY = $address
+    $env:VOIDCONNECT_RELAY_KEY = $key
+    Write-Host "$address"
+}
 function Install-Git {
     Step 'Git'
     if (-not (Have git)) {
@@ -112,8 +138,13 @@ function Build {
         $setup = Get-ChildItem $made -Filter '*-setup.exe' | Select-Object -First 1
         if (-not $setup) { throw "No client installer was made in $made." }
         New-Item -ItemType Directory -Force $Out | Out-Null
-        Copy-Item (Join-Path $Folder 'target\release\VoidConnect-Receiver.exe') $Out -Force
-        Copy-Item $setup.FullName (Join-Path $Out 'VoidConnect-Setup.exe') -Force
+        # Names of earlier versions of this script.
+        'VoidConnect-Receiver.exe', 'VoidConnect-Setup.exe' | ForEach-Object { Remove-Item (Join-Path $Out $_) -ErrorAction SilentlyContinue }
+        $server = Join-Path $Folder 'target\release\VoidConnect-Receiver.exe'
+        Copy-Item $setup.FullName (Join-Path $Out 'VoidConnect Client Setup.exe') -Force
+        Copy-Item $server (Join-Path $Out 'VoidConnect Server Setup.exe') -Force
+        # The same program. It looks at its name to know that it's the relay.
+        Copy-Item $server (Join-Path $Out 'VoidConnect Relay Server Setup.exe') -Force
     } finally { Pop-Location }
 }
 
@@ -124,6 +155,7 @@ try {
     New-Item -ItemType Directory -Force $temp | Out-Null
     $began = Get-Date
     Update-Path
+    Get-Relay
     Install-Git
     Install-Cpp
     Install-Rust
@@ -133,8 +165,10 @@ try {
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
     Step ('Done in {0:n0} minutes' -f ((Get-Date) - $began).TotalMinutes)
     Write-Host "Your files are in: $Out"
-    Write-Host '  VoidConnect-Receiver.exe   for each server'
-    Write-Host '  VoidConnect-Setup.exe      for the laptop'
+    Write-Host "  VoidConnect Relay Server Setup.exe   first, on $env:VOIDCONNECT_RELAY"
+    Write-Host '  VoidConnect Server Setup.exe         on every other server'
+    Write-Host '  VoidConnect Client Setup.exe         on the computers you connect from'
+    Write-Host 'The setups contain the key of your relay, so only give them to people you trust.'
     Start-Process explorer.exe "`"$Out`""
 } catch {
     Write-Host "`nStopped: $($_.Exception.Message)" -ForegroundColor Red

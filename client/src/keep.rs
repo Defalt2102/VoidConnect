@@ -92,6 +92,11 @@ impl Keep {
         std::fs::write(self.dir.join("relay"), seal(d.settings.relay_key.as_bytes(), false)?)?;
         Ok(r)
     }
-    pub fn settings(&self) -> Settings { self.data.lock().unwrap().settings.clone() }
+    /// With the relay from the setup, unless another one was entered.
+    pub fn settings(&self) -> Settings {
+        let mut s = self.data.lock().unwrap().settings.clone();
+        if s.relay.is_empty() { if let Some((r, k)) = vc_proto::built_in() { s.relay = r; s.relay_key = k; } }
+        s
+    }
     pub fn server(&self, id: &str) -> Option<Server> { self.data.lock().unwrap().servers.iter().find(|s| s.id == id).cloned() }
 }

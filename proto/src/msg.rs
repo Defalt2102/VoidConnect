@@ -10,7 +10,8 @@ pub const MAX_CLIPBOARD: usize = 4 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Open {
     Control { name: String, version: String },
-    Pair { name: String, proof: [u8; 32] },
+    /// One proof for every way to read what was typed, as only the receiver knows which kind of password it is.
+    Pair { name: String, proofs: Vec<[u8; 32]> },
     List { path: String },
     Download { path: String },
     /// `size` bytes follow. The receiver never replaces a file, it picks a free name.

@@ -9,6 +9,7 @@ mod service;
 mod store;
 mod system;
 mod video;
+mod window;
 
 use anyhow::{bail, Result};
 use std::{io::Write, path::PathBuf};
@@ -16,18 +17,21 @@ use store::{home, Config, Store};
 use vc_proto::{pair, route::short_id, RELAY_PORT, RELAY_SESSIONS};
 use windows::{
     core::{w, PCWSTR},
-    Win32::{System::Console::{SetConsoleOutputCP, SetConsoleTitleW}, UI::{HiDpi::*, Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}},
+    Win32::{System::Console::{FreeConsole, SetConsoleOutputCP, SetConsoleTitleW}, UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*}},
 };
 
 const HELP: &str = "VoidConnect Receiver
 
-  (nothing)                      open the menu
+  (nothing)                      install, or show the ID and password
+  menu                           all of this as a menu
   install [options]              install or update the service
       --relay ADDRESS --relay-key KEY   sign in at this relay
       --relay-here [ADDRESS]            be the relay, reachable at this public address
-      --code CODE                       pairing code to accept for the next 24 hours
+      --password PASSWORD               your own password that always works
       --port PORT                       UDP port, normally 47800
-  pair                           make a new pairing code
+  password [--new]               show the ID and password, or make a new one
+  password --own PASSWORD        set your own that always works
+  password --no-own              remove it
   clients                        list paired devices
   unpair NUMBER                  remove one
   status                         show the ID, relay and last events
@@ -74,21 +78,25 @@ fn go(args: &[String]) -> Result<()> {
             if let Some(p) = opt(args, "--port") { c.port = p.parse()?; }
             if let (Some(r), Some(k)) = (opt(args, "--relay"), opt(args, "--relay-key")) { c.relay = Some((r, k)); }
             s.set_config(&c)?;
-            println!("ID    {}\nCode  {}", short_id(&s.identity()?.fingerprint()), s.open_code(opt(args, "--code"), 600)?);
+            println!("ID        {}\nPassword  {}", short_id(&s.identity()?.fingerprint()), s.password()?);
             return runtime()?.block_on(agent::run(s, false));
         }
+        Some("window") => { let Some(d) = opt(args, "--data") else { bail!("Say where the data is: window --data FOLDER") }; let s = Store::open(PathBuf::from(d))?; s.password()?; return window::show(s, has(args, "--fresh")) }
         Some("help" | "--help" | "-h" | "/?") => { println!("{HELP}"); return Ok(()) }
         _ => {}
     }
     if !unsafe { IsUserAnAdmin() }.as_bool() { return elevate(args) }
     unsafe { let _ = SetConsoleTitleW(w!("VoidConnect Receiver")); }
     match args.iter().map(String::as_str).find(|a| *a != "--window") {
-        None => menu()?,
+        None if service::is_home() => return look(false),
+        None if vc_proto::built_in().is_some() => return setup(),
+        None | Some("menu") => menu()?,
         Some("install") => {
             let c = config(args)?;
-            install(&c, opt(args, "--code"))?;
+            install(&c)?;
+            println!("{}", card(&data()?)?);
         }
-        Some("pair") => show_code(&data()?)?,
+        Some("password") => { let s = data()?; if has(args, "--new") { s.new_password()?; } if let Some(p) = opt(args, "--own") { s.set_own(Some(&p))? } if has(args, "--no-own") { s.set_own(None)? } println!("{}", card(&s)?) }
         Some("clients") => clients(&data()?),
         Some("unpair") => {
             let n: usize = args.iter().find_map(|a| a.parse().ok()).unwrap_or(0);
@@ -126,27 +134,47 @@ fn config(args: &[String]) -> Result<Config> {
         c.relay = Some((r, check_key(&k)?));
         c.relay_here = None;
     }
+    if let Some(p) = opt(args, "--password") { let s = data()?; s.set_own(Some(&p))?; c.own = s.config().own; }
     Ok(c)
 }
-fn install(c: &Config, code: Option<String>) -> Result<()> {
+/// What people get who double-click the setup: everything by itself, and in the end the ID and password.
+fn setup() -> Result<()> {
+    let r = (|| {
+        let Some((relay, key)) = vc_proto::built_in() else { bail!("This setup knows no relay.") };
+        let name = std::env::current_exe()?.file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        println!("VoidConnect Server {}\n\nPlease wait a moment.\n", vc_proto::VERSION);
+        // An update of the relay with the normal setup leaves it the relay.
+        let args = if name.contains("relay") || data()?.config().relay_here.is_some() { vec!["--relay-here".to_string(), "--relay-key".into(), key] }
+            else { vec!["--relay".into(), relay, "--relay-key".into(), key] };
+        install(&config(&args)?)
+    })();
+    if let Err(e) = r {
+        let text: Vec<u16> = format!("The setup stopped.\n\n{e:#}").encode_utf16().chain([0]).collect();
+        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("VoidConnect Server"), MB_ICONERROR | MB_SETFOREGROUND); }
+        std::process::exit(1)
+    }
+    look(true)
+}
+/// The window with the ID and password, without the black one behind it.
+fn look(fresh: bool) -> Result<()> {
+    unsafe { let _ = FreeConsole(); }
+    window::show(data()?, fresh)
+}
+fn install(c: &Config) -> Result<()> {
     if c.port < 1024 || c.port == RELAY_PORT || RELAY_SESSIONS.contains(&c.port) { bail!("Port {} can’t be used, take another one.", c.port) }
     let s = data()?;
     s.set_config(c)?;
-    let fixed = code.is_some();
-    if let Some(k) = code { s.open_code(Some(k), 24 * 3600)?; }
+    s.password()?;
     println!("Installing …");
     service::install(c.port, c.relay_here.is_some())?;
     println!("Done. It starts with Windows from now on.\n");
     if let Some(k) = &c.relay_here {
         println!("This server is the relay. If a router or cloud firewall is in front of it, open there:\n  UDP {RELAY_PORT}, UDP {} to {}\nRelay key for the client and other servers:\n  {k}\n", RELAY_SESSIONS.start(), RELAY_SESSIONS.end());
     }
-    if fixed { println!("ID  {}\nThe pairing code you gave works once, within 24 hours.", short_id(&s.identity()?.fingerprint())) } else { show_code(&s)? }
     Ok(())
 }
-fn show_code(s: &Store) -> Result<()> {
-    println!("Enter this in the client under “Add server”:\n\n  ID    {}\n  Code  {}\n\nThe code works once, within 15 minutes.", short_id(&s.identity()?.fingerprint()), s.open_code(None, 900)?);
-    Ok(())
-}
+/// ID and password, the two things a client needs.
+fn card(s: &Store) -> Result<String> { Ok(format!("ID:  {}\nPassword:  {}", short_id(&s.identity()?.fingerprint()), s.password()?)) }
 fn clients(s: &Store) {
     let all = s.paired();
     if all.is_empty() { println!("No device is paired yet.") }
@@ -184,17 +212,19 @@ fn menu() -> Result<()> {
             _ => bail!("Nothing was installed."),
         }
         println!();
-        install(&config(&a)?, None)?;
+        install(&config(&a)?)?;
+        println!("{}", card(&data()?)?);
         ask("\nPress Enter to close. ");
         return Ok(());
     }
+    println!("{}\n", card(&data()?)?);
     loop {
-        println!("  1  Pair a new device\n  2  Paired devices\n  3  Status\n  4  Update to this version\n  5  Uninstall\n  Enter to close\n");
+        println!("  1  Make a new password\n  2  Paired devices\n  3  Status\n  4  Update to this version\n  5  Uninstall\n  Enter to close\n");
         let s = data()?;
         let pick = ask("Choose: ");
         println!();
         match pick.as_str() {
-            "1" => show_code(&s)?,
+            "1" => if ask("Whoever used the old one has to enter it, and their connections end. Type yes: ") == "yes" { s.new_password()?; println!("\n{}", card(&s)?) },
             "2" => {
                 clients(&s);
                 if !s.paired().is_empty() {
