@@ -78,7 +78,7 @@ The toolbar shows the delay and the way. **Direct** is the shortest one. **Via r
 
 ## Updates
 
-`build.ps1` puts every new version on GitHub as a release, and everything that's installed updates itself from there:
+GitHub builds every change on `main`, and then waits for your approval. After that the new version is a release, and everything that's installed updates itself from there:
 
 - **Servers** look every hour and update when nobody is connected. In VoidConnect, **Update** in a server's menu does it right away, and **Update servers** in the overview does it for all.
 - **VoidConnect** looks at the start and every hour. It updates by itself if you aren't connected to anything, otherwise it shows a button.
@@ -86,7 +86,24 @@ The toolbar shows the delay and the way. **Direct** is the shortest one. **Via r
 
 A server is back after a few seconds, with the same ID and the same passwords. If a new version doesn't keep running, the one before comes back by itself.
 
-Updates are signed with a key that only the computer with `build.ps1` has. Without the right signature nothing is installed, so a break-in at GitHub isn't enough. The releases don't contain the key of your relay. Versions from before there were updates need the new setup once.
+Updates are signed, and without the right signature nothing is installed. The releases don't contain the key of your relay. Versions from before there were updates need the new setup once.
+
+### Set up the approval
+
+Once, in the settings of the repository on GitHub:
+
+1. **Environments**, then the environment `release`. Create it if it isn't there.
+2. Tick **Required reviewers**, add yourself, and save. Do this before the next step, or updates go out without asking.
+3. Under **Deployment branches and tags**, only allow `main`.
+4. This puts the key for updates into the clipboard, on the computer that ran `build.ps1`:
+
+   ```powershell
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:LOCALAPPDATA\VoidConnect-build\update.key")) | Set-Clipboard
+   ```
+
+   Add it under **Environment secrets** with the name `UPDATE_KEY`.
+
+A newer change replaces one that still waits. `build.ps1` can publish too, without the approval. The setups it made can be used again for any number of new computers, as they update themselves.
 
 ## Shortcuts
 

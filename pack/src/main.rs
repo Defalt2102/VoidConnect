@@ -28,12 +28,13 @@ fn main() -> Result<()> {
         ["sign", file, build, dir] => {
             let dir = Path::new(dir);
             let mut m = Manifest { build: build.parse()?, files: Default::default() };
-            let secret = env("VOIDCONNECT_RELAY_KEY")?;
+            // GitHub builds without it, so it can't get in there.
+            let secret = std::env::var("VOIDCONNECT_RELAY_KEY").unwrap_or_default();
             for f in fs::read_dir(dir)? {
                 let f = f?;
                 let (name, data) = (f.file_name().to_string_lossy().to_string(), fs::read(f.path())?);
                 if name.starts_with("update.json") { continue }
-                if data.windows(secret.len()).any(|w| w == secret.as_bytes()) { bail!("{name} contains the key of the relay, so it must not be published") }
+                if !secret.is_empty() && data.windows(secret.len()).any(|w| w == secret.as_bytes()) { bail!("{name} contains the key of the relay, so it must not be published") }
                 m.files.insert(name, File { sha256: hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref()), size: data.len() as u64 });
             }
             let (k, text) = (key(file)?, serde_json::to_vec_pretty(&m)?);
@@ -42,7 +43,13 @@ fn main() -> Result<()> {
             fs::write(dir.join("update.json"), text)?;
             fs::write(dir.join("update.json.sig"), sig)?;
         }
-        _ => bail!("key FILE | stamp FILE FROM TO | sign FILE BUILD FOLDER"),
+        // Whether installed versions would go from the last release to this one.
+        ["follows", file, build, list, sig] => {
+            if !Path::new(file).exists() { bail!("{file} is missing") }
+            let last = verify(&fs::read(list)?, &fs::read_to_string(sig)?, &hex(key(file)?.public_key().as_ref())).context("This isn't the key the last release was signed with")?;
+            if build.parse::<u64>()? <= last.build { bail!("Build {} is already out, which is newer", last.build) }
+        }
+        _ => bail!("key FILE | follows FILE BUILD LIST SIGNATURE | stamp FILE FROM TO | sign FILE BUILD FOLDER"),
     }
     Ok(())
 }

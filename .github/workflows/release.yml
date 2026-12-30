@@ -1,0 +1,99 @@
+# Builds every change on main. After someone approved it, it's signed and published, and everything installed updates itself.
+# The approval and the key belong to the environment "release" in the settings of the repository. See the README.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', build.ps1]
+  workflow_dispatch:
+permissions:
+  contents: read
+# A newer change replaces one that still waits for approval.
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: cargo test --locked -p vc-proto -p vc-relay -p vc-receiver -p vc-pack
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      build: ${{ steps.number.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: number
+        shell: bash
+        run: |
+          n=$(date -u +%Y%m%d%H%M)
+          echo "build=$n" >> "$GITHUB_OUTPUT"
+          echo "VOIDCONNECT_BUILD=$n" >> "$GITHUB_ENV"
+      - name: Client and server
+        run: cargo build --release --locked -p vc-receiver -p vc-client --features tauri/custom-protocol
+      - name: Client installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tauri" public
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tauri.zip" https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-pc-windows-msvc.zip
+          (cd "$RUNNER_TEMP" && echo 'b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c *tauri.zip' | sha256sum -c)
+          unzip -q "$RUNNER_TEMP/tauri.zip" -d "$RUNNER_TEMP/tauri"
+          (cd client && "$RUNNER_TEMP/tauri/cargo-tauri.exe" tauri bundle --bundles nsis)
+          cp target/release/bundle/nsis/*-setup.exe public/VoidConnect-Client-Setup.exe
+          cp target/release/VoidConnect-Receiver.exe public/VoidConnect-Server.exe
+          git archive --format=tar.gz -o public/VoidConnect-Relay-Source.tar.gz HEAD
+          ls -l public
+          test "$(target/release/VoidConnect-Receiver.exe version | tr -d '\r')" = "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) (build $VOIDCONNECT_BUILD)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: public, path: public, if-no-files-found: error, retention-days: 35 }
+
+  publish:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Waits here for the approval.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      BUILD: ${{ needs.build.outputs.build }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: public, path: public }
+      - name: Signing tool
+        run: cargo build --release --locked -p vc-pack
+      - name: Last release
+        run: |
+          mkdir last
+          gh release download --dir last --pattern 'update.json*'
+      - name: Sign
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$UPDATE_KEY" ] || { echo "::error::The secret UPDATE_KEY is missing in the environment release. The README says how to add it."; exit 1; }
+          key=$RUNNER_TEMP/update.key
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf %s "$UPDATE_KEY" | base64 -d > "$key")
+          # With another key than before, nothing that's installed would accept the update.
+          target/release/vc-pack follows "$key" "$BUILD" last/update.json last/update.json.sig
+          target/release/vc-pack sign "$key" "$BUILD" public
+      - name: Publish
+        run: |
+          set -euo pipefail
+          # A draft first, so that nobody finds half an update.
+          gh release create "build-$BUILD" --draft --target "$GITHUB_SHA" --title "Build $BUILD" --notes 'Installed versions update themselves with this. New computers need the setups from build.ps1.' public/*
+          gh release edit "build-$BUILD" --draft=false --latest
