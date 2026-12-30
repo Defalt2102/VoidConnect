@@ -16,7 +16,7 @@ function h(tag, props = {}, ...kids) {
     else if (k in el && k !== 'list' && typeof v !== 'string') el[k] = v
     else el.setAttribute(k, v === true ? '' : v)
   }
-  el.append(...kids.flat().filter(x => x !== null && x !== undefined && x !== false))
+  el.append(...kids.flat(Infinity).filter(x => x !== null && x !== undefined && x !== false))
   return el
 }
 function icon(n) {
@@ -123,7 +123,8 @@ function control(c, id) {
   c.addEventListener('pointermove', e => { if (mine()) hand(id, at(e)) })
   c.addEventListener('pointerdown', e => {
     if (!mine()) return
-    e.preventDefault(); c.focus({ preventScroll: true }); c.setPointerCapture(e.pointerId)
+    // Not prevented here, or the mouseup that lets the button go again would never come.
+    c.focus({ preventScroll: true }); c.setPointerCapture(e.pointerId)
     hand(id, at(e)); hand(id, { t: 'button', b: e.button, down: true })
   })
   // Further buttons of a mouse come as moves, so look at the mouse events for them.
@@ -187,7 +188,7 @@ function groups(list) {
   const m = new Map(), by = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })
   const star = list.filter(s => s.starred).sort(by)
   if (star.length) m.set('Starred', star)
-  for (const s of list.filter(s => !s.starred).sort((a, b) => (a.group || '~').localeCompare(b.group || '~') || by(a, b))) { const g = s.group || 'Servers'; m.set(g, [...m.get(g) ?? [], s]) }
+  for (const s of list.filter(s => !s.starred).sort((a, b) => !a.group - !b.group || a.group.localeCompare(b.group) || by(a, b))) { const g = s.group || 'Servers'; m.set(g, [...m.get(g) ?? [], s]) }
   return m
 }
 function drawList() {
@@ -286,14 +287,14 @@ function session(id) {
   const bar = h('div.block.bar', { onpointerenter: () => clearTimeout(tuck), onpointerleave: () => tuckSoon(900) },
     ib('monitor', 'Display', e => displayMenu(e, id), { class: 'icon displays' }),
     ib('zap', 'Picture quality', e => qualityMenu(e, id)),
-    ib('maximize', 'Original size', () => { real = !real; $('.screen .hold').classList.toggle('real', real); dirty('live'); wishes(); c.focus() }, { class: 'icon real' }),
+    ib('scan', 'Original size', () => { real = !real; $('.screen .hold').classList.toggle('real', real); dirty('live'); wishes(); c.focus() }, { class: 'icon real' }),
     h('span.sep'),
     ib('keyboard', 'Keys and actions', e => actionMenu(e, id)),
     ib('folder', 'Files (Ctrl+Alt+F)', () => files(id)),
     ib('eye', 'Only watch', () => { const s = byId(id); s.viewOnly = !s.viewOnly; saveServer(s); c.blur(); c.focus() }, { class: 'icon only' }),
     ib('layout-grid', 'Side by side (Ctrl+Alt+G)', () => show('grid'), { class: 'icon side-by' }),
-    h('span.sep'), h('span.txt'), ib('columns-2', 'Full screen (Ctrl+Alt+Enter)', fullscreen, { class: 'icon fs' }), full && ib('x', 'Close', () => shut(id)))
-  bar.querySelector('.fs').replaceChildren(icon(full ? 'minimize' : 'columns-2'))
+    h('span.sep'), h('span.txt'), ib('maximize', 'Full screen (Ctrl+Alt+Enter)', fullscreen, { class: 'icon fs' }), full && ib('x', 'Close', () => shut(id)))
+  bar.querySelector('.fs').replaceChildren(icon(full ? 'minimize' : 'maximize'))
   const tuckSoon = ms => { clearTimeout(tuck); tuck = setTimeout(() => { if (!$('.menu')) bar.classList.add('tucked') }, ms) }
   const el = h('div.block.screen', { 'data-id': id }, h('div.hold' + (real ? '.real' : ''), {}), bar, h('div.pull', { onpointerenter: () => { bar.classList.remove('tucked'); tuckSoon(2500) } }))
   // The picture is there from the start, so it gets the keyboard at once.
@@ -446,6 +447,7 @@ function addServer() {
   const seg = h('div.seg', {}, [['one', 'One server'], ['many', 'Several at once']].map(([m, t]) => h('button', { type: 'button', 'data-m': m, onclick: () => set(m) }, t)))
   function set(m) {
     mode = m
+    const old = body.parentNode?.querySelector('.error'); if (old) old.textContent = ''
     seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === m)))
     if (m === 'one') body.replaceChildren(seg, field('at', 'ID or address', '', { placeholder: 'ABCDE-FGHJK or server.example.com', required: true, autofocus: true }), code(''), h('div.two', {}, field('name', 'Name', '', { placeholder: 'Same as the computer' }), group()))
     else {
