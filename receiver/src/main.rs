@@ -16,8 +16,8 @@ use std::{io::Write, path::PathBuf};
 use store::{home, Config, Store};
 use vc_proto::{pair, route::short_id, RELAY_PORT, RELAY_SESSIONS};
 use windows::{
-    core::{w, PCWSTR},
-    Win32::{System::Console::{FreeConsole, SetConsoleOutputCP, SetConsoleTitleW}, UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*}},
+    core::{s, w, HSTRING, PCWSTR},
+    Win32::{Foundation::CloseHandle, System::{Com::{CoInitializeEx, COINIT_APARTMENTTHREADED}, Console::{FreeConsole, SetConsoleOutputCP, SetConsoleTitleW}, LibraryLoader::{GetModuleHandleW, GetProcAddress}, Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE}}, UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*}},
 };
 
 const HELP: &str = "VoidConnect Receiver
@@ -39,10 +39,20 @@ const HELP: &str = "VoidConnect Receiver
   run --data FOLDER              run without installing, for trying it out";
 
 fn main() {
-    unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); let _ = SetConsoleOutputCP(65001); }
+    unsafe {
+        // Looked up, as Windows Server 2016 doesn't have it and wouldn't even start the program.
+        if let Some(f) = GetModuleHandleW(w!("user32.dll")).ok().and_then(|m| GetProcAddress(m, s!("SetProcessDpiAwarenessContext"))) {
+            let f: extern "system" fn(DPI_AWARENESS_CONTEXT) -> i32 = std::mem::transmute(f);
+            f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let _ = SetConsoleOutputCP(65001);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Double-clicked, a crash would only be a window that's gone.
+    if args.is_empty() { std::panic::set_hook(Box::new(|p| tell(&format!("VoidConnect crashed. Please pass this on:\n\n{p}")))); }
     if let Err(e) = go(&args) {
         eprintln!("\n{e:#}");
+        note(&format!("{e:#}"));
         if args.is_empty() || args.iter().any(|a| a == "--window") { ask("\nPress Enter to close. "); }
         std::process::exit(1);
     }
@@ -109,16 +119,41 @@ fn go(args: &[String]) -> Result<()> {
     if has(args, "--window") { ask("\nPress Enter to close. "); }
     Ok(())
 }
-/// Starts itself again with the Windows question for administrator rights.
+/// Starts itself again with the Windows question for administrator rights, and stays until that one ends:
+/// Windows may drop the question if whoever asked is gone, and a crash would go unnoticed.
 fn elevate(args: &[String]) -> Result<()> {
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     if args.iter().any(|a| a.contains('"')) { bail!("Quotes don’t work here.") }
     let mut line: Vec<String> = args.iter().map(|a| format!("\"{a}\"")).collect();
     if !args.is_empty() { line.push("--window".into()) }
-    let (exe, line) = (wide(&std::env::current_exe()?.to_string_lossy()), wide(&line.join(" ")));
-    let r = unsafe { ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(line.as_ptr()), None, SW_SHOWNORMAL) };
-    if r.0 as usize <= 32 { bail!("This needs administrator rights.") }
+    let (exe, line) = (HSTRING::from(std::env::current_exe()?.as_os_str()), HSTRING::from(line.join(" ")));
+    let mut x = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"), lpFile: PCWSTR(exe.as_ptr()), lpParameters: PCWSTR(line.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default()
+    };
+    println!("VoidConnect needs administrator rights. Please allow the Windows question. It may wait in the taskbar.");
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        ShellExecuteExW(&mut x).map_err(|e| anyhow::anyhow!("Windows didn’t start it with administrator rights: {}", e.message()))?;
+        if x.hProcess.is_invalid() { return Ok(()) }
+        let _ = FreeConsole();
+        WaitForSingleObject(x.hProcess, INFINITE);
+        let mut code = 0;
+        GetExitCodeProcess(x.hProcess, &mut code)?;
+        let _ = CloseHandle(x.hProcess);
+        // 1 means it said why itself.
+        if code > 1 { tell(&format!("VoidConnect closed unexpectedly (code 0x{code:08X}). An antivirus program can do that too.\n\nMore is in {}", log_file().display())) }
+    }
     Ok(())
+}
+/// What the setup did, for when something goes wrong.
+fn log_file() -> PathBuf { std::env::temp_dir().join("VoidConnect-setup.log") }
+fn note(t: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_file()) { let _ = writeln!(f, "{t}"); }
+}
+/// A message that needs no console.
+fn tell(t: &str) {
+    note(t);
+    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("VoidConnect Server"), MB_ICONERROR | MB_SETFOREGROUND); }
 }
 fn check_key(k: &str) -> Result<String> { if pair::normalize(k).is_none() { bail!("“{k}” is not a relay key.") } Ok(k.to_string()) }
 /// Starts from what's there, so an update keeps its settings.
@@ -142,23 +177,22 @@ fn setup() -> Result<()> {
     let r = (|| {
         let Some((relay, key)) = vc_proto::built_in() else { bail!("This setup knows no relay.") };
         let name = std::env::current_exe()?.file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        note(&format!("Setup {} as {name}, on {:?}", vc_proto::VERSION, sysinfo::System::long_os_version()));
         println!("VoidConnect Server {}\n\nPlease wait a moment.\n", vc_proto::VERSION);
         // An update of the relay with the normal setup leaves it the relay.
         let args = if name.contains("relay") || data()?.config().relay_here.is_some() { vec!["--relay-here".to_string(), "--relay-key".into(), key] }
             else { vec!["--relay".into(), relay, "--relay-key".into(), key] };
         install(&config(&args)?)
     })();
-    if let Err(e) = r {
-        let text: Vec<u16> = format!("The setup stopped.\n\n{e:#}").encode_utf16().chain([0]).collect();
-        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("VoidConnect Server"), MB_ICONERROR | MB_SETFOREGROUND); }
-        std::process::exit(1)
-    }
+    if let Err(e) = r { tell(&format!("The setup stopped.\n\n{e:#}")); std::process::exit(1) }
+    note("Installed.");
     look(true)
 }
 /// The window with the ID and password, without the black one behind it.
 fn look(fresh: bool) -> Result<()> {
     unsafe { let _ = FreeConsole(); }
-    window::show(data()?, fresh)
+    if let Err(e) = data().and_then(|d| window::show(d, fresh)) { tell(&format!("The window doesn’t open.\n\n{e:#}")); std::process::exit(1) }
+    Ok(())
 }
 fn install(c: &Config) -> Result<()> {
     if c.port < 1024 || c.port == RELAY_PORT || RELAY_SESSIONS.contains(&c.port) { bail!("Port {} can’t be used, take another one.", c.port) }

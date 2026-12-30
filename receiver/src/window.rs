@@ -27,11 +27,12 @@ const BAD: COLORREF = rgb(0xff8b9a);
 const W: i32 = 500;
 const H: i32 = 474;
 
-const COPY: i32 = 1;
-const RENEW: i32 = 2;
-const SAVE: i32 = 3;
-const REMOVE: i32 = 4;
-const FIELD: i32 = 5;
+// 1 and 2 are Enter and Esc for Windows.
+const COPY: i32 = 11;
+const RENEW: i32 = 12;
+const SAVE: i32 = 13;
+const REMOVE: i32 = 14;
+const FIELD: i32 = 15;
 
 #[derive(Clone)]
 struct View { store: Rc<Store>, id: String, password: String, own: bool, state: (bool, String), said: (bool, String), fresh: bool, big: HFONT, head: HFONT, text: HFONT, small: HFONT, field: HBRUSH, dpi: i32 }
@@ -157,7 +158,7 @@ unsafe extern "system" fn handle(win: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             LRESULT(view().map_or(0, |v| v.field.0 as isize))
         }
         WM_COMMAND if (wp.0 >> 16) as u32 == BN_CLICKED => {
-            match (wp.0 & 0xffff) as i32 { 2 if lp.0 == 0 => { let _ = DestroyWindow(win); } 1 if lp.0 == 0 || GetFocus() == field(win) => act(win, SAVE), n => act(win, n) }
+            match (wp.0 & 0xffff) as i32 { 2 => { let _ = DestroyWindow(win); } 1 => if GetFocus() == field(win) { act(win, SAVE) }, n => act(win, n) }
             LRESULT(0)
         }
         WM_TIMER => {

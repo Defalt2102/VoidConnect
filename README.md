@@ -75,11 +75,15 @@ Drop files on a server's screen to upload them. In full screen, move the mouse t
 
 ## Build it
 
-On Windows, one script installs what's missing, runs the tests, and puts the setups in **VoidConnect Setup** on the desktop. The relay is `voidconnect.nuggetguild.com`, unless you give another one with `-Relay ADDRESS`:
+On Windows, one script installs what's missing, puts the setups in **VoidConnect Setup** on the desktop, and removes what was only needed for building. The relay is `voidconnect.nuggetguild.com`, unless you give another one with `-Relay ADDRESS`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
+
+`-Test` also runs the tests. `-Keep` leaves the build files, so the next build is much faster. Git, Rust and the C++ Build Tools stay installed. So does the key of the relay, in `%LOCALAPPDATA%\VoidConnect-build`: a new one would lock out everything that's already installed.
+
+If a server setup fails, it says why. What it did is in `%TEMP%\VoidConnect-setup.log`.
 
 By hand, Rust and the Microsoft C++ Build Tools are needed.
 
