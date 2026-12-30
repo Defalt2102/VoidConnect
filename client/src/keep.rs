@@ -2,7 +2,7 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Mutex};
-use vc_proto::net::Identity;
+use vc_proto::{net::Identity, update::Built};
 use windows::Win32::{Foundation::{LocalFree, HLOCAL}, Security::Cryptography::*};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -48,7 +48,7 @@ impl Default for Settings {
 #[serde(default)]
 pub struct Data { pub servers: Vec<Server>, pub settings: Settings }
 
-pub struct Keep { dir: PathBuf, pub data: Mutex<Data>, pub identity: Identity }
+pub struct Keep { dir: PathBuf, pub data: Mutex<Data>, pub identity: Identity, pub built: Option<Built> }
 
 fn seal(b: &[u8], open: bool) -> Result<Vec<u8>> {
     unsafe {
@@ -79,7 +79,13 @@ impl Keep {
             Err(_) => Data::default(),
         };
         if let Ok(b) = std::fs::read(dir.join("relay")) { data.settings.relay_key = String::from_utf8(seal(&b, true)?)?; }
-        Ok(Self { dir, data: Mutex::new(data), identity })
+        // Updates come without what the setup knew, so it's kept.
+        let kept = dir.join("setup");
+        let built = match vc_proto::built_in() {
+            Some(b) => { std::fs::write(&kept, seal(&serde_json::to_vec(&b)?, false)?)?; Some(b) }
+            None => std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&seal(&b, true).ok()?).ok()),
+        };
+        Ok(Self { dir, data: Mutex::new(data), identity, built })
     }
     pub fn change<T>(&self, f: impl FnOnce(&mut Data) -> T) -> Result<T> {
         let mut d = self.data.lock().unwrap();
@@ -95,7 +101,7 @@ impl Keep {
     /// With the relay from the setup, unless another one was entered.
     pub fn settings(&self) -> Settings {
         let mut s = self.data.lock().unwrap().settings.clone();
-        if s.relay.is_empty() { if let Some((r, k)) = vc_proto::built_in() { s.relay = r; s.relay_key = k; } }
+        if s.relay.is_empty() { if let Some(b) = &self.built { s.relay = b.relay.clone(); s.relay_key = b.key.clone(); } }
         s
     }
     pub fn server(&self, id: &str) -> Option<Server> { self.data.lock().unwrap().servers.iter().find(|s| s.id == id).cloned() }

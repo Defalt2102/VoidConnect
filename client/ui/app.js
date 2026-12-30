@@ -38,7 +38,10 @@ const span = s => s < 3600 ? `${Math.floor(s / 60)} min` : s < 86400 ? `${Math.f
 
 // ---------- What we know
 
-let servers = [], settings = {}, version = '', builtIn = false
+let servers = [], settings = {}, version = '', builtIn = false, build = 0
+/** Build of a newer client, if there is one. */
+let newest = null
+const updating = new Set()
 /** Per server: state, stats, displays, info, encoder, cursor, screen and what it was last asked for. */
 const live = new Map()
 let view = 'over', open = [], query = '', filesFor = null, real = false, full = false
@@ -75,7 +78,7 @@ function wanted(s) {
     const w = upTo((hold?.clientWidth ?? 1280) * dpr), top = real ? 7680 : w
     if (s.quality === 'sharp') return { display: l.display, w: 7680, h: 7680, fps: 60, kbps: 40000 }
     if (s.quality === 'saver') return { display: l.display, w: Math.min(top, 1280), h: 1280, fps: 15, kbps: 1500 }
-    return { display: l.display, w: top, h: 7680, fps: 30, kbps: 14000 }
+    return { display: l.display, w: top, h: 7680, fps: 60, kbps: 14000 }
   }
   if (view === 'grid' && open.includes(s.id)) {
     const c = $(`.cell[data-id="${s.id}"] .hold`)
@@ -258,7 +261,7 @@ function empty() {
 function overview() {
   const list = matching(), up = servers.filter(s => there(s.id)).length
   return h('div.over', {}, partner,
-    h('header.top', {}, h('h2', {}, 'Your servers'), h('span.chip', { id: 'count' }, `${up} of ${servers.length} available`)),
+    h('header.top', {}, h('h2', {}, 'Your servers'), h('span.chip', { id: 'count' }, `${up} of ${servers.length} available`), newest && h('button.main', { onclick: updateClient }, icon('download'), 'Update VoidConnect'), up > 0 && h('button.ghost', { onclick: updateAll }, icon('refresh-cw'), 'Update servers')),
     [...groups(list)].map(([g, l]) => [h('h3', {}, g), h('div.cards', {}, l.map(card))]),
     !list.length && h('p.dim', {}, 'No server matches that.'))
 }
@@ -272,7 +275,7 @@ function card(s) {
 function meter(row, name, v, text) {
   row.replaceChildren(h('span', { style: 'width: 52px' }, name), h('span.meter' + (v > .9 ? '.high' : ''), {}, h('i', { style: `transform: scaleX(${Math.min(Math.max(v, 0), 1)})` })), h('span', { style: 'min-width: 62px; text-align: right' }, text))
 }
-function wayText(l) { return `${l.state.ms} ms ${l.state.direct ? 'direct' : 'via relay'}` }
+function wayText(l) { return `${l.state.ms} ms ${l.state.way}` }
 /** Fills in what changes all the time, without building everything anew. */
 function refresh() {
   const c = $('#count'); if (c) c.textContent = `${servers.filter(s => there(s.id)).length} of ${servers.length} available`
@@ -306,6 +309,7 @@ function session(id) {
   let tuck
   const bar = h('div.block.bar', { onpointerenter: () => clearTimeout(tuck), onpointerleave: () => tuckSoon(900) },
     ib('monitor', 'Display', e => displayMenu(e, id), { class: 'icon displays' }),
+    ib('resolution', 'Resolution', e => resolutionMenu(e, id)),
     ib('zap', 'Picture quality', e => qualityMenu(e, id)),
     ib('scan', 'Original size', () => { real = !real; $('.screen .hold').classList.toggle('real', real); dirty('live'); wishes(); c.focus() }, { class: 'icon real' }),
     h('span.sep'),
@@ -441,6 +445,7 @@ function serverMenu(e, id) {
     !there(id) && s.macs.length && { icon: 'zap', name: 'Wake it', do: () => wake(id) },
     on && { icon: 'lock', name: 'Lock', do: () => act(id, 'lock') },
     on && { icon: 'power', name: 'Restart', bad: true, stay: true, do: () => restart(id) },
+    there(id) && { icon: 'download', name: updating.has(id) ? 'Updating' : 'Update', do: () => updateServer(id) },
     { icon: 'copy', name: 'Copy the ID', do: () => run(invoke('copy', { text: s.ident }).then(() => toast('The ID is in the clipboard.'))) },
     { icon: 'pencil', name: 'Edit', stay: true, do: () => editServer(s) },
   ])
@@ -465,9 +470,59 @@ function displayMenu(e, id) {
   const l = of(id)
   menu(e, (l.displays ?? []).map((d, i) => ({ icon: 'monitor', name: `Display ${i + 1}  ${d.w} × ${d.h}`, on: l.display === i, do: () => { l.display = i; wishes(true) } })))
 }
+/** Of the server's display itself. The picture here follows as soon as the server shows it. */
+async function resolutionMenu(e, id) {
+  // The event forgets its button while we wait.
+  const at = { type: 'click', currentTarget: e.currentTarget }, l = of(id), display = l.display, all = await run(invoke('modes', { id, display }))
+  if (!all || view !== id) return
+  const d = l.displays?.[display], hold = $('.screen .hold'), W = hold.clientWidth * devicePixelRatio, H = hold.clientHeight * devicePixelRatio
+  const off = ([w, h]) => Math.abs(Math.log(w / W)) + Math.abs(Math.log(h / H))
+  const best = all.reduce((a, b) => off(b) < off(a) ? b : a), set = ([w, h]) => () => run(invoke('resize', { id, display, w, h }))
+  menu(at, [
+    { icon: 'maximize', name: `Fits this window  ${best[0]} × ${best[1]}`, do: set(best) },
+    { icon: 'monitor', name: 'Back to the server’s own', do: set([0, 0]) }, '-',
+    ...all.map(m => ({ icon: 'resolution', name: `${m[0]} × ${m[1]}`, on: d?.w === m[0] && d?.h === m[1], do: set(m) })),
+  ])
+}
 function qualityMenu(e, id) {
   const s = byId(id), q = (v, name, i) => ({ icon: i, name, on: (s.quality || 'auto') === v, do: () => { s.quality = v; saveServer(s); wishes(true) } })
   menu(e, [q('auto', 'Automatic', 'check'), q('sharp', 'Sharp and smooth', 'monitor'), q('saver', 'Slow connection', 'wifi-off')])
+}
+
+// ---------- Updates
+
+/** True if it got a new one. It restarts by itself, with the same ID and passwords. */
+async function updateServer(id, quiet) {
+  if (updating.has(id)) return false
+  const name = byId(id).name
+  updating.add(id)
+  if (!quiet) toast(`${name} looks for an update.`)
+  try {
+    const b = await invoke('update_server', { id })
+    if (b) { toast(`${name} is updated and restarts. It’s back in a few seconds.`); setTimeout(() => invoke('retry', { id }), 6000) } else if (!quiet) toast(`${name} has the newest version.`)
+    return !!b
+  } catch (e) { toast(`${name}: ${e}`); return false } finally { updating.delete(id) }
+}
+function updateAll() {
+  const all = servers.filter(s => there(s.id))
+  confirm('Update all available servers?', `${all.length === 1 ? 'One server is' : `${all.length} servers are`} available. Those with a new version restart VoidConnect, which ends connections to them for a few seconds.`, 'Update', () => {
+    void (async () => {
+      const left = [...all]; let n = 0
+      // A few at a time. The relay may be one of them, so whoever fails gets a second try by hand.
+      await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) if (await updateServer(left.shift().id, true)) n++ }))
+      toast(n ? `${n === 1 ? 'One server was' : `${n} servers were`} updated.` : 'No server needed an update.')
+    })()
+  })
+}
+async function updateClient() { toast('VoidConnect closes for a moment and comes back updated.'); await run(invoke('update_client')) }
+/** By itself only when that disturbs nobody: right after the start or in the background, and without a connection. */
+async function lookForUpdate() {
+  if (!build) return
+  newest = await invoke('newest').catch(() => null)
+  if (!newest) return
+  const busy = open.length || updating.size || $('dialog') || [...partner.querySelectorAll('input')].some(i => i.value)
+  if (!busy && (performance.now() < 20000 || document.hidden)) return updateClient()
+  if (view === 'over') dirty('stage')
 }
 
 // ---------- Dialogs
@@ -577,7 +632,7 @@ async function upload(id, paths) {
 const look = t => { document.documentElement.dataset.theme = t === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : t }
 async function reload() {
   const d = await invoke('load')
-  servers = d.servers; settings = d.settings; version = d.version; builtIn = d.builtIn
+  servers = d.servers; settings = d.settings; version = d.version; builtIn = d.builtIn; build = d.build
   for (const [id, said] of Object.entries(d.said)) Object.assign(of(id), said)
   open = open.filter(byId)
   look(settings.theme); all(); void present()
@@ -628,3 +683,5 @@ let dots
 addEventListener('pointermove', e => { if (!dots && !active()) dots = requestAnimationFrame(() => { dots = 0; const c = $('.canvas i'); c.style.setProperty('--mx', `${e.clientX}px`); c.style.setProperty('--my', `${e.clientY}px`) }) }, { passive: true })
 await reload()
 invoke('ready')
+void lookForUpdate()
+setInterval(lookForUpdate, 3600000)

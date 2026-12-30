@@ -93,6 +93,7 @@ pub fn run(ctl: Arc<Ctl>, hub: Arc<Hub>, out: mpsc::Sender<(FrameHead, Vec<u8>)>
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let me = NEXT.fetch_add(1, Relaxed);
     let mut seq = 0u32;
+    let mut pace = Pace::default();
     let mut fails = 0;
     loop {
         let wish = {
@@ -103,7 +104,7 @@ pub fn run(ctl: Arc<Ctl>, hub: Arc<Hub>, out: mpsc::Sender<(FrameHead, Vec<u8>)>
         };
         let src = hub.source(wish.display);
         src.want(me, wish.fps);
-        let r = stream(&ctl, &src, wish, &out, &say, &mut seq);
+        let r = stream(&ctl, &src, wish, &out, &say, &mut seq, &mut pace);
         src.leave(me);
         match r {
             Ok(true) => fails = 0,
@@ -117,11 +118,11 @@ pub fn run(ctl: Arc<Ctl>, hub: Arc<Hub>, out: mpsc::Sender<(FrameHead, Vec<u8>)>
     }
 }
 /// Until something about the picture changes. False when the client is gone.
-fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::Sender<(FrameHead, Vec<u8>)>, say: &mpsc::UnboundedSender<ServerMsg>, seq: &mut u32) -> Result<bool> {
+fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::Sender<(FrameHead, Vec<u8>)>, say: &mpsc::UnboundedSender<ServerMsg>, seq: &mut u32, pace: &mut Pace) -> Result<bool> {
     let fps = wish.fps.clamp(1, 60);
-    let step = Duration::from_micros(1_000_000 / fps as u64);
+    let mut step = Duration::from_micros(1_000_000 / fps as u64);
     let top = wish.kbps.clamp(100, 60_000);
-    let mut rate = top;
+    pace.enter(top);
     let mut fitter = Fitter { r: fir::Resizer::new(), out: vec![] };
     let mut enc: Option<(Box<dyn encode::Encoder>, usize, usize, usize, usize)> = None;
     let (mut seen, mut pic): (u64, Option<Arc<Frame>>) = (0, None);
@@ -142,12 +143,13 @@ fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::
         let Some(f) = pic.clone() else { continue };
         let key = ctl.key.load(Relaxed);
         if !fresh && !key { if polish == 0 { continue } polish -= 1; }
-        if ctl.sent.lock().unwrap().full() { fresh = true; std::thread::sleep(Duration::from_millis(4)); if judged.elapsed() > Duration::from_millis(400) { judge(ctl, &mut rate, top, &mut enc, true); judged = Instant::now(); } continue }
-        if judged.elapsed() > Duration::from_millis(1000) { judge(ctl, &mut rate, top, &mut enc, false); judged = Instant::now(); }
+        if ctl.sent.lock().unwrap().full() { fresh = true; std::thread::sleep(Duration::from_millis(4)); if judged.elapsed() > Duration::from_millis(400) { judge(ctl, pace, top, &mut enc, true); judged = Instant::now(); } continue }
+        if judged.elapsed() > Duration::from_millis(1000) { judge(ctl, pace, top, &mut enc, false); judged = Instant::now(); }
 
         if enc.as_ref().is_none_or(|e| (e.1, e.2) != (f.w, f.h)) {
             let (w, h) = fit(f.w, f.h, wish.max_w.max(64) as usize, wish.max_h.max(64) as usize);
-            let e = encode::new(w as u32, h as u32, fps, rate)?;
+            let e = encode::new(w as u32, h as u32, fps, pace.rate)?;
+            step = Duration::from_micros(1_000_000 / fps.min(e.most()) as u64);
             let _ = say.send(ServerMsg::Encoder(e.name().into()));
             enc = Some((e, f.w, f.h, w, h));
             ctl.key.store(true, Relaxed);
@@ -159,7 +161,7 @@ fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::
         fresh = false;
         let Some(p) = e.encode(bgra, key)? else { polish = polish.max(1); if key { ctl.key.store(true, Relaxed) } continue };
         let now = Instant::now();
-        due = due.max(now + purse.pay(p.data.len(), rate, now));
+        due = due.max(now + purse.pay(p.data.len(), pace.rate, now));
         *seq = seq.wrapping_add(1);
         ctl.sent.lock().unwrap().out.push_back((*seq, Instant::now()));
         let head = FrameHead { seq: *seq, key: p.key, w: *w as u16, h: *h as u16, len: p.data.len() as u32 };
@@ -167,11 +169,23 @@ fn stream(ctl: &Ctl, src: &crate::capture::Source, wish: VideoWish, out: &mpsc::
     }
 }
 type Enc = Option<(Box<dyn encode::Encoder>, usize, usize, usize, usize)>;
-/// Goes down fast and up slowly.
-fn judge(ctl: &Ctl, rate: &mut u32, top: u32, enc: &mut Enc, full: bool) {
+/// What the line has turned out to carry. It outlasts a change of size, or every one would clog a thin line anew.
+#[derive(Default)]
+struct Pace { rate: u32, thin: bool }
+impl Pace {
+    /// Careful at first, as a full line shows as lag for seconds.
+    fn enter(&mut self, top: u32) { self.rate = self.rate.max(if self.thin { 1000 } else { 6000 }).min(top); }
+    /// Goes down fast and up slowly, except in the beginning.
+    fn judge(&mut self, slow: bool, top: u32) {
+        self.thin |= slow;
+        self.rate = if slow { (self.rate * 7 / 10).max(top.min(250)) } else { (self.rate * if self.thin { 11 } else { 14 } / 10 + 50).min(top) };
+    }
+}
+fn judge(ctl: &Ctl, pace: &mut Pace, top: u32, enc: &mut Enc, full: bool) {
     let slow = std::mem::take(&mut ctl.sent.lock().unwrap().slow) || full;
-    let to = if slow { (*rate * 7 / 10).max(top.min(250)) } else { (*rate * 11 / 10 + 50).min(top) };
-    if to != *rate { *rate = to; if let Some(e) = enc { e.0.bitrate(to) } }
+    let was = pace.rate;
+    pace.judge(slow, top);
+    if pace.rate != was { if let Some(e) = enc { e.0.bitrate(pace.rate) } }
 }
 
 #[cfg(test)]
@@ -198,6 +212,21 @@ mod tests {
         let (mut p, t) = (Purse::new(), Instant::now());
         for i in 0..60 { assert!(p.pay(5000, 1500, t + Duration::from_millis(33 * i)).is_zero()) }
         assert!(Purse::new().pay(40_000, 1500, Instant::now()).is_zero());
+    }
+    #[test]
+    fn remembers_the_line() {
+        let mut p = Pace::default();
+        p.enter(14000);
+        assert_eq!(p.rate, 6000);
+        for _ in 0..3 { p.judge(false, 14000) }
+        assert_eq!(p.rate, 14000);
+        for _ in 0..5 { p.judge(true, 14000) }
+        let thin = p.rate;
+        p.enter(14000);
+        assert_eq!(p.rate, thin);
+        // A preview in between doesn't slow the big picture down for long.
+        p.enter(250); p.enter(14000);
+        assert_eq!(p.rate, 1000);
     }
     #[test]
     fn distance_is_no_congestion() {

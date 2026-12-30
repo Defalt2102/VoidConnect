@@ -16,12 +16,38 @@ See and control your Windows servers from one window.
 
 If a router or a cloud firewall is in front of the relay, open these ports there. The Windows firewall is taken care of.
 
-The name only has to point to the server. The relay doesn't use HTTP, so it needs no web server settings and no SSL certificate. With Cloudflare, set the name to "DNS only".
+The name only has to point to the server, and needs no SSL certificate. With Cloudflare, set it to "DNS only".
 
 | Port | For |
 | --- | --- |
 | UDP 47801 | Relay |
 | UDP 47810 to 48009 | Passing connections on |
+| TCP 443, TCP 80, UDP 443 | The same through networks that block the others, like hotels and offices |
+
+### If the relay's server already has a web server
+
+Then the web server has the ports 80 and 443, and has to pass VoidConnect on. The Linux setup adds that to nginx by itself if it can. Otherwise, add this to nginx and reload it:
+
+```nginx
+server {
+  listen 80;
+  # listen 443 ssl;  with any certificate, also one you made yourself
+  server_name voidconnect.nuggetguild.com;
+  location = /voidconnect {
+    proxy_pass http://127.0.0.1:47801;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+  }
+}
+```
+
+`proxy_pass` takes the address of the relay if that's another computer, or if nginx runs in a container. Do it for port 443 too, as some networks only allow that one. VoidConnect recognises the relay by its key, so the certificate doesn't have to be a real one.
+
+To check, open `http://voidconnect.nuggetguild.com/voidconnect` in a browser. It says "The VoidConnect relay is on."
 
 ## Connect
 
@@ -41,6 +67,26 @@ Run this as administrator on each one to set your own password right away:
 ```powershell
 & '.\VoidConnect Server Setup.exe' install --relay ADDRESS --relay-key KEY --password PASSWORD
 ```
+
+### Resolution
+
+The toolbar of a server has a button for the resolution of its display. **Fits this window** takes the size that suits your window best. The change lasts until the server restarts or you choose **Back to the server's own**. A server without a monitor only offers what its graphics driver does.
+
+### If it feels slow
+
+The toolbar shows the delay and the way. **Direct** is the shortest one. **Via relay** goes through the relay's internet line both ways, so its upload speed counts. **Via relay, TCP 443** means that the network you're in blocks everything better. For a thin line, choose **Slow connection** under picture quality.
+
+## Updates
+
+`build.ps1` puts every new version on GitHub as a release, and everything that's installed updates itself from there:
+
+- **Servers** look every hour and update when nobody is connected. In VoidConnect, **Update** in a server's menu does it right away, and **Update servers** in the overview does it for all.
+- **VoidConnect** looks at the start and every hour. It updates by itself if you aren't connected to anything, otherwise it shows a button.
+- The **relay on Linux** looks every six hours and builds itself anew.
+
+A server is back after a few seconds, with the same ID and the same passwords. If a new version doesn't keep running, the one before comes back by itself.
+
+Updates are signed with a key that only the computer with `build.ps1` has. Without the right signature nothing is installed, so a break-in at GitHub isn't enough. The releases don't contain the key of your relay. Versions from before there were updates need the new setup once.
 
 ## Shortcuts
 
@@ -67,7 +113,7 @@ Drop files on a server's screen to upload them. In full screen, move the mouse t
 
 ## Good to know
 
-- Everything runs over UDP. Networks that block it, like some hotels and offices, can't connect.
+- Networks with a sign-in page only let VoidConnect through after you've signed in there with a browser.
 - It shows the server's own screen, not a Remote Desktop session. Someone connected by Remote Desktop has a separate one.
 - Ctrl+Alt+Del only works if the server's Windows policy "Disable or enable software Secure Attention Sequence" allows it for services.
 - Waking a server needs a connection to another one of the same group in the same network.
@@ -81,7 +127,9 @@ On Windows, one script installs what's missing, puts the setups in **VoidConnect
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-`-Test` also runs the tests. `-Keep` leaves the build files, so the next build is much faster. Git, Rust and the C++ Build Tools stay installed. So does the key of the relay, in `%LOCALAPPDATA%\VoidConnect-build`: a new one would lock out everything that's already installed.
+`-Test` also runs the tests. `-Keep` leaves the build files, so the next build is much faster. Git, Rust and the C++ Build Tools stay installed. So do two keys, in `%LOCALAPPDATA%\VoidConnect-build`. Make a copy of that folder and keep it private: without `relay.json`, new setups don't find what's installed, and without `update.key`, installed versions don't accept updates any more.
+
+The first time, a GitHub window opens for the sign-in, because the script publishes the update. `-NoPublish` leaves that out.
 
 If a server setup fails, it says why. What it did is in `%TEMP%\VoidConnect-setup.log`.
 
@@ -95,6 +143,6 @@ cargo test --workspace
 cargo build --release --workspace
 ```
 
-Built that way, the relay has to be entered on each side, unless `VOIDCONNECT_RELAY` and `VOIDCONNECT_RELAY_KEY` are set.
+Built that way, the relay has to be entered on each side, and nothing updates itself.
 
 The relay also builds on Linux: `cargo build --release -p vc-relay`. It keeps its key in the folder given as its first argument.

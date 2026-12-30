@@ -74,9 +74,9 @@ impl Fleet {
             self.say(&live, &id, "state", json!({ "is": "connecting" }));
             let r = { let _d = self.doors.acquire().await; self.reach(&s.addr, &s.ident).await };
             let e = match r {
-                Ok((conn, direct)) if peer_fingerprint(&conn).as_deref() == Some(&s.fingerprint) => {
+                Ok((conn, way)) if peer_fingerprint(&conn).as_deref() == Some(&s.fingerprint) => {
                     let t = Instant::now();
-                    let e = self.talk(&s, &conn, direct, &live).await.err().unwrap_or_else(|| anyhow!("The connection ended."));
+                    let e = self.talk(&s, &conn, way, &live).await.err().unwrap_or_else(|| anyhow!("The connection ended."));
                     let unpaired = matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == 2u32.into());
                     conn.close(0u32.into(), b"");
                     { let mut l = live.lock().unwrap(); l.conn = None; l.tell = None; }
@@ -93,21 +93,23 @@ impl Fleet {
         }
     }
     /// By address first if there is one, otherwise with the relay's help.
-    async fn reach(&self, addr: &str, ident: &str) -> Result<(quinn::Connection, bool)> {
+    /// Also says which way it is, as that explains most of the delay.
+    async fn reach(&self, addr: &str, ident: &str) -> Result<(quinn::Connection, String)> {
         let mut last = anyhow!("There is neither an address nor a relay for it.");
         if !addr.is_empty() {
-            match async { self.node.dial(resolve(addr, DEFAULT_PORT).await?, Duration::from_secs(4)).await }.await { Ok(c) => return Ok((c, true)), Err(e) => last = e }
+            match async { self.node.dial(resolve(addr, DEFAULT_PORT).await?, Duration::from_secs(4)).await }.await { Ok(c) => return Ok((c, "direct".into())), Err(e) => last = e }
         }
         let s = self.keep.settings();
         if ident.is_empty() || s.relay.is_empty() { return Err(last) }
         let r = self.relay.get(&self.node, &s.relay, &s.relay_key).await?;
-        reach(&self.node, &r, ident).await
+        let (c, direct) = reach(&self.node, &r, ident).await?;
+        Ok((c, if direct { "direct".into() } else if r.by.ends_with("47801") && r.by.starts_with("UDP") { "via relay".into() } else { format!("via relay, {}", r.by) }))
     }
-    async fn talk(self: &Arc<Self>, s: &Server, conn: &quinn::Connection, direct: bool, live: &Arc<Mutex<Live>>) -> Result<()> {
+    async fn talk(self: &Arc<Self>, s: &Server, conn: &quinn::Connection, way: String, live: &Arc<Mutex<Live>>) -> Result<()> {
         let id = &s.id;
         let (mut w, mut r) = conn.open_bi().await?;
         w.set_priority(10)?;
-        send(&mut w, &Open::Control { name: self.keep.settings().device, version: VERSION.into() }).await?;
+        send(&mut w, &Open::Control { name: self.keep.settings().device, version: update::version() }).await?;
         let ServerMsg::Welcome(info) = tokio::time::timeout(Duration::from_secs(8), recv(&mut r)).await?? else { bail!("It gave an odd answer.") };
         let (tell, mut told) = mpsc::unbounded_channel();
         {
@@ -118,7 +120,7 @@ impl Fleet {
         }
         if info.macs != s.macs || info.os != s.os { let _ = self.keep.change(|d| if let Some(x) = d.servers.iter_mut().find(|x| x.id == *id) { x.macs = info.macs.clone(); x.os = info.os.clone(); }); }
         self.say(live, id, "info", serde_json::to_value(&info)?);
-        self.say(live, id, "state", json!({ "is": "online", "direct": direct, "ms": conn.rtt().as_millis() as u64 }));
+        self.say(live, id, "state", json!({ "is": "online", "way": way, "ms": conn.rtt().as_millis() as u64 }));
         let write = async { while let Some(m) = told.recv().await { send(&mut w, &m).await? } anyhow::Ok(()) };
         let read = async {
             loop {
@@ -158,7 +160,7 @@ impl Fleet {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let now = conn.stats().udp_rx.bytes;
-                self.say(live, id, "state", json!({ "is": "online", "direct": direct, "ms": conn.rtt().as_millis() as u64, "rate": (now - before) / 2 }));
+                self.say(live, id, "state", json!({ "is": "online", "way": way, "ms": conn.rtt().as_millis() as u64, "rate": (now - before) / 2 }));
                 before = now;
             }
             #[allow(unreachable_code)]
@@ -227,6 +229,33 @@ impl Fleet {
         };
         self.keep.change(|d| { match d.servers.iter_mut().find(|x| x.id == s.id) { Some(x) => { x.fingerprint = s.fingerprint.clone(); if !s.addr.is_empty() { x.addr = s.addr.clone() } } None => d.servers.push(s.clone()) } })?;
         Ok(s)
+    }
+
+    /// Asks a server something, over its connection if there is one and otherwise only for this.
+    pub async fn ask(&self, id: &str, q: Open, wait: Duration) -> Result<Reply> {
+        let open = self.conn(id).ok();
+        let conn = match &open {
+            Some(c) => c.clone(),
+            None => {
+                let s = self.keep.server(id).ok_or_else(|| anyhow!("That server isn’t in the list."))?;
+                let (c, _) = self.reach(&s.addr, &s.ident).await?;
+                if peer_fingerprint(&c).as_deref() != Some(&s.fingerprint) { c.close(0u32.into(), b""); bail!("Another computer answers there, its key doesn’t match.") }
+                c
+            }
+        };
+        let r = async {
+            let (mut w, mut r) = conn.open_bi().await?;
+            send(&mut w, &q).await?;
+            match tokio::time::timeout(wait, recv(&mut r)).await {
+                Ok(Ok(Reply::Error(e))) => bail!(e),
+                Ok(Ok(x)) => Ok(x),
+                _ if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == 2u32.into()) => bail!("Its password has changed, or its version is too old for this. Then run the new server setup there once."),
+                Err(_) => bail!("It doesn’t answer."),
+                _ => bail!("Its version is too old for this. Run the new server setup there once."),
+            }
+        }.await;
+        if open.is_none() { conn.close(0u32.into(), b"") }
+        r
     }
 
     pub async fn list(&self, id: &str, path: String) -> Result<Reply> {

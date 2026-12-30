@@ -81,10 +81,11 @@ main { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-heigh
 [data-rest] .nebula { animation-play-state: paused }
 
 .screen { position: absolute; inset: 0; overflow: hidden; display: grid; background: var(--surface) }
-.screen .hold { min-width: 0; min-height: 0; overflow: hidden; display: grid; place-items: center; background: #000; border-radius: 17px }
+.screen .hold { container-type: size; min-width: 0; min-height: 0; overflow: hidden; display: grid; place-items: center; background: #000; border-radius: 17px }
 .screen .hold.real { overflow: auto; place-items: start }
-.screen canvas { display: block; outline: 0; max-width: 100%; max-height: 100%; touch-action: none; grid-area: 1 / 1 }
-.screen .hold.real canvas { max-width: none; max-height: none }
+/* As big as fits, whatever size the server's display has. */
+.screen canvas { display: block; outline: 0; width: min(100cqw, 100cqh * var(--ar, 1.7778)); height: auto; aspect-ratio: var(--ar, 1.7778); touch-action: none; grid-area: 1 / 1 }
+.screen .hold.real canvas { width: auto; aspect-ratio: auto }
 .wait { grid-area: 1 / 1; display: grid; justify-items: center; gap: 12px; text-align: center; color: #efe9fb; padding: 30px; z-index: 1 }
 /* The last picture stays as a faint memory, so the words on it can be read. */
 .hold:has(> .wait) canvas { opacity: .14 }

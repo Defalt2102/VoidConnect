@@ -6,8 +6,10 @@ mod encode;
 mod files;
 mod input;
 mod service;
+mod sps;
 mod store;
 mod system;
+mod update;
 mod video;
 mod window;
 
@@ -35,6 +37,7 @@ const HELP: &str = "VoidConnect Receiver
   clients                        list paired devices
   unpair NUMBER                  remove one
   status                         show the ID, relay and last events
+  update                         get the newest version now
   uninstall [--forget]           remove the service, with --forget also keys and pairings
   run --data FOLDER              run without installing, for trying it out";
 
@@ -75,6 +78,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> { Ok(tokio::runtime::Builder::ne
 fn go(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("service") => return service::dispatch(),
+        Some("version") => { println!("{}", vc_proto::update::version()); return Ok(()) }
         Some("agent") => {
             let s = Store::open(home().join("data"))?;
             let r = runtime()?.block_on(agent::run(Store::open(&s.dir)?, true));
@@ -111,6 +115,13 @@ fn go(args: &[String]) -> Result<()> {
         Some("unpair") => {
             let n: usize = args.iter().find_map(|a| a.parse().ok()).unwrap_or(0);
             match data()?.unpair(n.wrapping_sub(1))? { Some(p) => println!("{} is removed.", p.name), None => bail!("There is no device with that number.") }
+        }
+        Some("update") => {
+            let s = data()?;
+            match update::look(&s, true)? {
+                Some(m) => { update::install(&s, &m)?; service::ask_for_restart(); println!("Build {} is installed and starts now.", m.build) }
+                None => println!("This is the newest version: {}", vc_proto::update::version()),
+            }
         }
         Some("status") => status(&data()?)?,
         Some("uninstall") => uninstall(has(args, "--forget"))?,
@@ -159,6 +170,8 @@ fn check_key(k: &str) -> Result<String> { if pair::normalize(k).is_none() { bail
 /// Starts from what's there, so an update keeps its settings.
 fn config(args: &[String]) -> Result<Config> {
     let mut c = data()?.config();
+    if let Some(b) = vc_proto::built_in() { c.update = Some(b.update); }
+    c.skip = None;
     if let Some(p) = opt(args, "--port") { c.port = p.parse()?; }
     if has(args, "--relay-here") {
         let key = match opt(args, "--relay-key") { Some(k) => check_key(&k)?, None => c.relay_here.clone().unwrap_or_else(pair::new_code) };
@@ -175,10 +188,10 @@ fn config(args: &[String]) -> Result<Config> {
 /// What people get who double-click the setup: everything by itself, and in the end the ID and password.
 fn setup() -> Result<()> {
     let r = (|| {
-        let Some((relay, key)) = vc_proto::built_in() else { bail!("This setup knows no relay.") };
+        let Some(vc_proto::update::Built { relay, key, .. }) = vc_proto::built_in() else { bail!("This setup knows no relay.") };
         let name = std::env::current_exe()?.file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        note(&format!("Setup {} as {name}, on {:?}", vc_proto::VERSION, sysinfo::System::long_os_version()));
-        println!("VoidConnect Server {}\n\nPlease wait a moment.\n", vc_proto::VERSION);
+        note(&format!("Setup {} as {name}, on {:?}", vc_proto::update::version(), sysinfo::System::long_os_version()));
+        println!("VoidConnect Server {}\n\nPlease wait a moment.\n", vc_proto::update::version());
         // An update of the relay with the normal setup leaves it the relay.
         let args = if name.contains("relay") || data()?.config().relay_here.is_some() { vec!["--relay-here".to_string(), "--relay-key".into(), key] }
             else { vec!["--relay".into(), relay, "--relay-key".into(), key] };
@@ -203,7 +216,7 @@ fn install(c: &Config) -> Result<()> {
     service::install(c.port, c.relay_here.is_some())?;
     println!("Done. It starts with Windows from now on.\n");
     if let Some(k) = &c.relay_here {
-        println!("This server is the relay. If a router or cloud firewall is in front of it, open there:\n  UDP {RELAY_PORT}, UDP {} to {}\nRelay key for the client and other servers:\n  {k}\n", RELAY_SESSIONS.start(), RELAY_SESSIONS.end());
+        println!("This server is the relay. If a router or cloud firewall is in front of it, open there:\n  UDP {RELAY_PORT}, UDP {} to {}\nand for networks that block those: TCP 443, UDP 443, TCP 80\nRelay key for the client and other servers:\n  {k}\n", RELAY_SESSIONS.start(), RELAY_SESSIONS.end());
     }
     Ok(())
 }
@@ -232,7 +245,7 @@ fn uninstall(forget: bool) -> Result<()> {
     Ok(())
 }
 fn menu() -> Result<()> {
-    println!("VoidConnect Receiver {}\n", vc_proto::VERSION);
+    println!("VoidConnect Receiver {}\n", vc_proto::update::version());
     if !service::installed() {
         println!("How will this server be reached?\n");
         println!("  1  It has a public address or an open port. It becomes the relay for all others too.");

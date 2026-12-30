@@ -16,6 +16,11 @@ pub enum Open {
     Download { path: String },
     /// `size` bytes follow. The receiver never replaces a file, it picks a free name.
     Upload { dir: String, name: String, size: u64 },
+    /// Asks for the newest version. It restarts by itself afterwards.
+    Update,
+    /// Sizes the display can have.
+    Modes { display: u32 },
+    Resize { display: u32, w: u32, h: u32 },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -26,6 +31,10 @@ pub enum Reply {
     File { size: u64 },
     Saved { path: String },
     Error(String),
+    Updating { build: u64 },
+    Current,
+    Modes(Vec<(u32, u32)>),
+    Done,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

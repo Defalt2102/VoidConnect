@@ -37,7 +37,7 @@ export class Screen {
     const dec = this.dec = new VideoDecoder({
       output: f => {
         const c = this.canvas
-        if (c.width !== f.displayWidth || c.height !== f.displayHeight) { c.width = f.displayWidth; c.height = f.displayHeight }
+        if (c.width !== f.displayWidth || c.height !== f.displayHeight) { c.width = f.displayWidth; c.height = f.displayHeight; c.style.setProperty('--ar', c.width / c.height) }
         this.ctx.drawImage(f, 0, 0)
         f.close()
         if (!this.shown++) this.onfirst?.()

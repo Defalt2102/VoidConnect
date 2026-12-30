@@ -133,7 +133,7 @@ pub struct Node {
 impl Node {
     /// `listen` for those who accept connections. IPv4, as that's what the relay and routers in between speak.
     pub fn new(id: &Identity, addr: SocketAddr, listen: bool) -> Result<Self> {
-        let sock = UdpSocket::bind(addr)?;
+        let sock = roomy(addr)?;
         let raw = sock.try_clone()?;
         let server = if listen { Some(server_config(id)?) } else { None };
         let mut ep = quinn::Endpoint::new(quinn::EndpointConfig::default(), server, sock, Arc::new(quinn::TokioRuntime))?;
@@ -152,6 +152,28 @@ impl Node {
             Err(_) => Err(anyhow!("It doesn’t answer.")),
         }
     }
+}
+/// A UDP socket with room for a whole picture. What the system gives by default overflows, and lost packets cost time.
+pub fn roomy(addr: SocketAddr) -> Result<UdpSocket> {
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let _ = s.set_recv_buffer_size(4 << 20);
+    let _ = s.set_send_buffer_size(2 << 20);
+    s.bind(&addr.into())?;
+    s.set_nonblocking(true)?;
+    Ok(s.into())
+}
+/// For the outer layer of a tunnel, which only has to look like any web site.
+pub fn outer_client() -> Result<Arc<rustls::ClientConfig>> {
+    let p = provider();
+    let mut c = rustls::ClientConfig::builder_with_provider(p.clone()).with_protocol_versions(&[&rustls::version::TLS13])?.dangerous().with_custom_certificate_verifier(Arc::new(OwnsKey(p))).with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(c))
+}
+pub fn outer_server(id: &Identity) -> Result<Arc<rustls::ServerConfig>> {
+    let (cert, key) = id.pki();
+    let mut c = rustls::ServerConfig::builder_with_provider(provider()).with_protocol_versions(&[&rustls::version::TLS13])?.with_no_client_auth().with_single_cert(cert, key)?;
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(c))
 }
 /// Host name or address, with or without a port.
 pub async fn resolve(addr: &str, port: u16) -> Result<SocketAddr> {

@@ -16,6 +16,8 @@ pub trait Encoder {
     fn encode(&mut self, bgra: &[u8], key: bool) -> Result<Option<Packet>>;
     fn bitrate(&mut self, kbps: u32);
     fn name(&self) -> &str;
+    /// Most pictures a second that make sense with it.
+    fn most(&self) -> u32 { 60 }
 }
 /// Width and height have to be even.
 pub fn new(w: u32, h: u32, fps: u32, kbps: u32) -> Result<Box<dyn Encoder>> {
@@ -23,7 +25,7 @@ pub fn new(w: u32, h: u32, fps: u32, kbps: u32) -> Result<Box<dyn Encoder>> {
     if w >= 640 && std::env::var_os("VOIDCONNECT_SOFTWARE").is_none() {
         if let Ok(e) = Hardware::new(w, h, fps, kbps) { return Ok(Box::new(e)) }
     }
-    Ok(Box::new(Software::new(w, h, fps, kbps)?))
+    Ok(Box::new(Software::new(w, h, fps.min(30), kbps)?))
 }
 
 struct Software { enc: oh::Encoder, pic: YuvPlanarImageMut<'static, u8>, w: usize, h: usize }
@@ -60,6 +62,7 @@ impl Encoder for Software {
         unsafe { self.enc.raw_api().set_option(ENCODER_OPTION_BITRATE, &mut b as *mut _ as *mut _); }
     }
     fn name(&self) -> &str { "Processor" }
+    fn most(&self) -> u32 { 30 }
 }
 
 struct Hardware {
@@ -189,7 +192,8 @@ impl Hardware {
         buf.Lock(&mut p, None, Some(&mut n))?;
         let data = std::slice::from_raw_parts(p, n as usize).to_vec();
         buf.Unlock()?;
-        Ok(Packet { key: has_idr(&data), data })
+        let key = has_idr(&data);
+        Ok(Packet { key, data: if key { crate::sps::at_once(data) } else { data } })
     }
 }
 /// Looks for a key picture in the Annex B stream.

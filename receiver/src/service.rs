@@ -1,8 +1,8 @@
 //! The Windows service. It runs as the system and keeps one agent alive in the session that has the screen,
 //! so the sign-in screen works too. The relay, if this machine is one, lives here and survives a change of session.
-use crate::store::{home, Store};
+use crate::{store::{home, Store}, update};
 use anyhow::{bail, Result};
-use std::{ffi::OsString, os::windows::ffi::OsStrExt, path::Path, sync::mpsc, time::Duration};
+use std::{ffi::OsString, os::windows::ffi::OsStrExt, path::Path, sync::mpsc, time::{Duration, Instant}};
 use windows::{
     core::{s, w, PCWSTR, PWSTR},
     Win32::{
@@ -19,6 +19,7 @@ use windows_service::{
 pub const NAME: &str = "VoidConnect";
 const STOP: PCWSTR = w!("Global\\VoidConnectStop");
 const SAS: PCWSTR = w!("Global\\VoidConnectSas");
+const AGAIN: PCWSTR = w!("Global\\VoidConnectAgain");
 
 struct Owned(HANDLE);
 impl Drop for Owned { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }
@@ -36,9 +37,10 @@ pub async fn told_to_stop() {
     }
 }
 /// Only the service may press Ctrl+Alt+Del, so the agent asks it to.
-pub fn ask_for_sas() -> bool {
-    unsafe { OpenEventW(EVENT_MODIFY_STATE, false, SAS).map(Owned).is_ok_and(|e| SetEvent(e.0).is_ok()) }
-}
+pub fn ask_for_sas() -> bool { ring(SAS) }
+/// After an update, so that the new version takes over.
+pub fn ask_for_restart() -> bool { ring(AGAIN) }
+fn ring(name: PCWSTR) -> bool { unsafe { OpenEventW(EVENT_MODIFY_STATE, false, name).map(Owned).is_ok_and(|e| SetEvent(e.0).is_ok()) } }
 fn press_sas() {
     unsafe {
         if let Ok(l) = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
@@ -80,7 +82,10 @@ fn service_main(_: Vec<OsString>) {
 }
 fn work() -> Result<()> {
     let store = Store::open(home().join("data"))?;
-    store.new_password()?;
+    // The changing password stays the same over an update, or it would lock people out who were asked to do it.
+    let (updated, mut pending) = update::started(&store);
+    if !updated { store.new_password()?; }
+    let began = Instant::now();
     let (tx, rx) = mpsc::channel();
     let status = service_control_handler::register(NAME, move |c| match c {
         ServiceControl::Stop | ServiceControl::Shutdown => { let _ = tx.send(()); ServiceControlHandlerResult::NoError }
@@ -93,6 +98,7 @@ fn work() -> Result<()> {
         // The default protection of these lets only the system and administrators touch them.
         let stop = Owned(CreateEventW(None, true, false, STOP)?);
         let sas = Owned(CreateEventW(None, false, false, SAS)?);
+        let again = Owned(CreateEventW(None, false, false, AGAIN)?);
         let job = Owned(CreateJobObjectW(None, None)?);
         let mut l = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -109,6 +115,15 @@ fn work() -> Result<()> {
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) { Err(mpsc::RecvTimeoutError::Timeout) => {} _ => break }
             if WaitForSingleObject(sas.0, 0) == WAIT_OBJECT_0 { press_sas() }
+            if WaitForSingleObject(again.0, 0) == WAIT_OBJECT_0 {
+                if let Some(a) = &agent { end(a, &stop) }
+                // Ending without a word counts as a crash, and after one Windows starts the service again.
+                std::process::exit(1);
+            }
+            if let Some(p) = &pending {
+                if fails >= 5 { if let Some(a) = &agent { end(a, &stop) } update::back(&store, p) }
+                if began.elapsed() > Duration::from_secs(60) && agent.is_some() && fails == 0 { update::proven(&store); pending = None; }
+            }
             let now = WTSGetActiveConsoleSessionId();
             if let Some(a) = &agent {
                 let dead = WaitForSingleObject(a.process.0, 0) == WAIT_OBJECT_0;
@@ -213,6 +228,12 @@ pub fn install(port: u16, relay: bool) -> Result<()> {
     let r = vc_proto::RELAY_SESSIONS;
     let ports = if relay { format!("{port},{},{}-{}", vc_proto::RELAY_PORT, r.start(), r.end()) } else { port.to_string() };
     system32("netsh.exe", &["advfirewall", "firewall", "add", "rule", "name=VoidConnect", "dir=in", "action=allow", "protocol=UDP", &format!("localport={ports}"), &format!("program={}", exe.display())])?;
+    let _ = system32("netsh.exe", &["advfirewall", "firewall", "delete", "rule", "name=VoidConnect strict networks"]);
+    if relay {
+        for (proto, ports) in [("UDP", "443".to_string()), ("TCP", format!("443,80,{}", vc_proto::RELAY_PORT))] {
+            system32("netsh.exe", &["advfirewall", "firewall", "add", "rule", "name=VoidConnect strict networks", "dir=in", "action=allow", &format!("protocol={proto}"), &format!("localport={ports}"), &format!("program={}", exe.display())])?;
+        }
+    }
     // Handy, but nothing depends on it.
     let _ = make_shortcut();
     start()
@@ -223,6 +244,7 @@ pub fn uninstall() -> Result<()> {
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?.open_service(NAME, ServiceAccess::DELETE)?.delete()?;
     }
     let _ = system32("netsh.exe", &["advfirewall", "firewall", "delete", "rule", "name=VoidConnect"]);
+    let _ = system32("netsh.exe", &["advfirewall", "firewall", "delete", "rule", "name=VoidConnect strict networks"]);
     let _ = std::fs::remove_file(shortcut());
     Ok(())
 }

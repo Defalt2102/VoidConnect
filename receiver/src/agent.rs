@@ -1,11 +1,11 @@
 //! The part that talks to clients. Runs in the session that has the screen.
-use crate::{capture::{self, Hub}, files, input::{self, Do}, service, store::Store, system, video};
+use crate::{capture::{self, Hub}, desk, files, input::{self, Do}, service, store::Store, system, update, video};
 use anyhow::{bail, Result};
-use std::{net::{Ipv4Addr, SocketAddr}, sync::{mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
+use std::{net::{Ipv4Addr, SocketAddr}, sync::{atomic::{AtomicUsize, Ordering::Relaxed}, mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
 use tokio::sync::{mpsc, Semaphore};
 use vc_proto::{net::*, pair, route::*, *};
 
-pub struct Host { pub store: Store, pub hub: Arc<Hub>, pub service: bool, pub info: HostInfo, guard: Mutex<Guard> }
+pub struct Host { pub store: Store, pub hub: Arc<Hub>, pub service: bool, pub info: HostInfo, guard: Mutex<Guard>, watched: AtomicUsize }
 
 /// Own passwords can be weak, so wrong ones make everybody wait, longer each time. Clients that are remembered don't notice.
 #[derive(Default)]
@@ -19,6 +19,7 @@ impl Guard {
 }
 
 pub async fn run(store: Store, service: bool) -> Result<()> {
+    system::go_first();
     let id = store.identity()?;
     let cfg = store.config();
     let addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.port);
@@ -31,7 +32,8 @@ pub async fn run(store: Store, service: bool) -> Result<()> {
             Err(_) => { tries += 1; tokio::time::sleep(Duration::from_millis(250)).await }
         }
     };
-    let host = Arc::new(Host { store, hub: Default::default(), service, info: system::info(service), guard: Default::default() });
+    let host = Arc::new(Host { store, hub: Default::default(), service, info: system::info(service), guard: Default::default(), watched: Default::default() });
+    if service { tokio::spawn(stay_current(host.clone())); }
     host.store.log(&format!("Ready as {} on UDP {}", short_id(&id.fingerprint()), cfg.port));
     if let Some((relay, key)) = cfg.relay.clone() { tokio::spawn(sign_in(host.clone(), node.clone(), relay, key)); }
     let doors = Arc::new(Semaphore::new(32));
@@ -44,7 +46,9 @@ pub async fn run(store: Store, service: bool) -> Result<()> {
                 drop(door);
                 if let Ok(Ok(Some((conn, fp, name, w, r)))) = greeted {
                     host.store.log(&format!("{name} connected from {}", conn.remote_address()));
+                    host.watched.fetch_add(1, Relaxed);
                     let end = session(&host, &conn, &fp, w, r).await;
+                    host.watched.fetch_sub(1, Relaxed);
                     conn.close(0u32.into(), b"");
                     host.store.log(&format!("{name} left{}", end.err().map(|e| format!(" ({e})")).unwrap_or_default()));
                 }
@@ -57,19 +61,61 @@ pub async fn run(store: Store, service: bool) -> Result<()> {
     Ok(())
 }
 
+/// Takes a new version when nobody is connected.
+async fn stay_current(host: Arc<Host>) {
+    if update_key(&host).is_none() || vc_proto::update::build() == 0 { return }
+    let mut told = String::new();
+    // Not all of them at the same moment.
+    let mut wait = 60 + rand::random::<u64>() % 120;
+    loop {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = 3000 + rand::random::<u64>() % 1200;
+        if host.watched.load(Relaxed) > 0 { wait = 300; continue }
+        let h = host.clone();
+        let r = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let Some(m) = update::look(&h.store, false)? else { return Ok(false) };
+            if h.watched.load(Relaxed) > 0 { return Ok(false) }
+            update::install(&h.store, &m)?;
+            Ok(true)
+        }).await;
+        let e = match r { Ok(Ok(true)) => { service::ask_for_restart(); return } Ok(Ok(false)) => String::new(), Ok(Err(e)) => e.to_string(), Err(e) => e.to_string() };
+        if e != told { if !e.is_empty() { host.store.log(&format!("Update: {e}")) } told = e; }
+    }
+}
+fn update_key(host: &Host) -> Option<String> { host.store.config().update }
+/// Someone asked for it from afar.
+async fn update_now(host: &Arc<Host>, w: &mut quinn::SendStream) -> Result<()> {
+    let h = host.clone();
+    host.store.log("Update asked for");
+    let r = tokio::task::spawn_blocking(move || -> Result<Option<u64>> {
+        if !h.service { bail!("Only the installed server can update itself.") }
+        let Some(m) = update::look(&h.store, true)? else { return Ok(None) };
+        update::install(&h.store, &m)?;
+        Ok(Some(m.build))
+    }).await?;
+    let restart = matches!(r, Ok(Some(_)));
+    let say = match r { Ok(Some(build)) => Reply::Updating { build }, Ok(None) => Reply::Current, Err(e) => Reply::Error(e.to_string()) };
+    let _ = send(w, &say).await;
+    let _ = w.finish();
+    // So that the answer gets there first.
+    let _ = tokio::time::timeout(Duration::from_secs(3), w.stopped()).await;
+    if restart { service::ask_for_restart(); }
+    Ok(())
+}
+
 async fn sign_in(host: Arc<Host>, node: Node, relay: String, key: String) {
     let mut wait = 1;
     let mut told = String::new();
     loop {
         let r: Result<()> = async {
             let port = node.ep.local_addr()?.port();
-            let l = enter(&node, &relay, &key).await?;
+            let l = Arc::new(enter(&node, &relay, &key).await?);
             let (mut w, mut r) = l.conn.open_bi().await?;
             send(&mut w, &RelayAsk::Register { host: host.info.host.clone(), near: near(port) }).await?;
             loop {
                 match recv(&mut r).await? {
                     RelaySay::Registered => { wait = 1; told.clear(); host.store.log("Signed in at the relay") }
-                    RelaySay::Way(way) => { tokio::spawn(meet(node.clone(), l.addr, way)); }
+                    RelaySay::Way(way) => { tokio::spawn(meet(node.clone(), l.clone(), way)); }
                     RelaySay::Error(e) => bail!(e),
                     _ => {}
                 }
@@ -84,7 +130,7 @@ async fn sign_in(host: Arc<Host>, node: Node, relay: String, key: String) {
 }
 type Greeted = (quinn::Connection, String, String, quinn::SendStream, quinn::RecvStream);
 /// Lets paired clients in, and new ones who know the password get remembered.
-async fn greet(host: &Host, inc: quinn::Incoming) -> Result<Option<Greeted>> {
+async fn greet(host: &Arc<Host>, inc: quinn::Incoming) -> Result<Option<Greeted>> {
     let conn = inc.await?;
     let Some(fp) = peer_fingerprint(&conn) else { bail!("no certificate") };
     let (mut w, mut r) = conn.accept_bi().await?;
@@ -115,6 +161,8 @@ async fn greet(host: &Host, inc: quinn::Incoming) -> Result<Option<Greeted>> {
             Ok(None)
         }
         Open::Control { name, .. } if host.store.is_paired(&fp) => Ok(Some((conn, fp, name.chars().filter(|c| !c.is_control()).take(64).collect(), w, r))),
+        // This takes longer than a greeting may.
+        Open::Update if host.store.is_paired(&fp) => { let host = host.clone(); tokio::spawn(async move { let _ = update_now(&host, &mut w).await; conn.close(0u32.into(), b""); }); Ok(None) }
         _ => { conn.close(2u32.into(), b"not paired"); Ok(None) }
     }
 }
@@ -149,14 +197,16 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
         anyhow::Ok(())
     };
     let read = async {
-        let mut all = capture::displays();
+        let (mut all, mut looked) = (capture::displays(), Instant::now());
         loop {
             match recv(&mut r).await? {
-                ClientMsg::Video(v) => { if v.is_some() { all = capture::displays(); } ctl.wish(v) }
+                ClientMsg::Video(v) => { if v.is_some() { all = capture::displays(); looked = Instant::now(); } ctl.wish(v) }
                 ClientMsg::KeyFrame => ctl.key(),
                 ClientMsg::Ack(n) => ctl.ack(n),
                 ClientMsg::Input(i) => {
                     if i.len() > 1024 { bail!("too much input") }
+                    // The size can change at any time, and the mouse has to hit the right spot.
+                    if looked.elapsed() > Duration::from_millis(500) { all = capture::displays(); looked = Instant::now(); }
                     let d = ctl.watching().and_then(|n| all.get(n as usize).or(all.first()).cloned());
                     hands.send(Do::Input(i, d))?;
                 }
@@ -174,8 +224,8 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
     let transfers = async {
         loop {
             let (w, r) = conn.accept_bi().await?;
-            let service = host.service;
-            tokio::spawn(async move { let _ = transfer(service, w, r).await; });
+            let host = host.clone();
+            tokio::spawn(async move { let _ = transfer(&host, w, r).await; });
         }
         #[allow(unreachable_code)]
         anyhow::Ok(())
@@ -191,12 +241,16 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
     };
     tokio::select! { x = write => x, x = show => x, x = read => x, x = transfers => x, x = allowed => x }
 }
-async fn transfer(service: bool, mut w: quinn::SendStream, mut r: quinn::RecvStream) -> Result<()> {
+async fn transfer(host: &Arc<Host>, mut w: quinn::SendStream, mut r: quinn::RecvStream) -> Result<()> {
     let _ = w.set_priority(-5);
+    let service = host.service;
     let done = match recv_max(&mut r, 70_000).await? {
         Open::List { path } => files::list(service, path).await.map(Some),
         Open::Download { path } => files::download(service, path, &mut w).await.map(|_| None),
         Open::Upload { dir, name, size } => files::upload(service, dir, name, size, &mut r).await.map(Some),
+        Open::Update => return update_now(host, &mut w).await,
+        Open::Modes { display } => on_display(display, |d| Ok(Reply::Modes(capture::modes(d)))).await.map(Some),
+        Open::Resize { display, w, h } => on_display(display, move |d| capture::resize(d, w, h).map(|_| Reply::Done)).await.map(Some),
         _ => bail!("not a transfer"),
     };
     match done {
@@ -208,6 +262,16 @@ async fn transfer(service: bool, mut w: quinn::SendStream, mut r: quinn::RecvStr
     let _ = w.stopped().await;
     Ok(())
 }
+async fn on_display(display: u32, f: impl FnOnce(&Display) -> Result<Reply> + Send + 'static) -> Result<Reply> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    // On a thread of its own, as it has to go to the desktop that's shown.
+    std::thread::spawn(move || {
+        desk::follow();
+        let all = capture::displays();
+        let _ = tell.send(match all.get(display as usize).or(all.first()) { Some(d) => f(d), None => Err(anyhow::anyhow!("This server has no display.")) });
+    });
+    told.await?
+}
 /// Everything that Windows only tells when asked: cursor, clipboard, displays, load.
 fn watch(ctl: Arc<video::Ctl>, say: mpsc::UnboundedSender<ServerMsg>, clips: std_mpsc::Receiver<String>) {
     let mut sys = sysinfo::System::new();
@@ -217,7 +281,7 @@ fn watch(ctl: Arc<video::Ctl>, say: mpsc::UnboundedSender<ServerMsg>, clips: std
         if on != awake { system::stay_awake(on); awake = on; cursor.again(); }
         if on { crate::desk::follow(); if let Some(m) = cursor.look() { let _ = say.send(m); } }
         if n % 10 == 0 { if let Some(t) = clip.changed() { let _ = say.send(ServerMsg::Clipboard(t)); } }
-        if n % 40 == 0 { let d = capture::displays(); if d != shown { let _ = say.send(ServerMsg::Displays(d.clone())); shown = d; } }
+        if n % 12 == 0 { let d = capture::displays(); if d != shown { let _ = say.send(ServerMsg::Displays(d.clone())); shown = d; } }
         if n % 100 == 0 && say.send(system::stats(&mut sys)).is_err() { return }
         match clips.recv_timeout(Duration::from_millis(if on { 25 } else { 50 })) {
             Ok(t) => clip.set(t),

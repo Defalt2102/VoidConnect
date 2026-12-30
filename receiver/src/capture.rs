@@ -9,7 +9,7 @@ use std::{
 };
 use vc_proto::Display;
 use windows::{
-    core::{Interface, BOOL},
+    core::{Interface, BOOL, PCWSTR},
     Win32::{
         Foundation::{HMODULE, LPARAM, RECT},
         Graphics::{Direct3D::*, Direct3D11::*, Dxgi::{Common::*, *}, Gdi::*},
@@ -35,6 +35,30 @@ pub fn displays() -> Vec<Display> {
     all.sort_by_key(|d| (!d.primary, d.x, d.y));
     all
 }
+
+/// Sizes this display can have, biggest first.
+pub fn modes(d: &Display) -> Vec<(u32, u32)> {
+    let name = wide(&d.name);
+    let mut all = vec![(d.w, d.h)];
+    for i in 0.. {
+        let mut m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(i), &mut m) }.as_bool() { break }
+        if m.dmBitsPerPel == 32 && m.dmPelsWidth >= 640 && m.dmPelsHeight >= 480 { all.push((m.dmPelsWidth, m.dmPelsHeight)) }
+    }
+    all.sort_by_key(|m| std::cmp::Reverse((m.0 as u64 * m.1 as u64, m.0)));
+    all.dedup();
+    all
+}
+/// Until the next restart, as nothing is written to the settings of Windows. 0 x 0 goes back to those.
+pub fn resize(d: &Display, w: u32, h: u32) -> Result<()> {
+    let name = wide(&d.name);
+    let m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, dmPelsWidth: w, dmPelsHeight: h, dmFields: DM_PELSWIDTH | DM_PELSHEIGHT, ..Default::default() };
+    if w > 0 && !modes(d).contains(&(w, h)) { bail!("This display has no {w} × {h}.") }
+    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), (w > 0).then_some(&m as *const _), None, CDS_TYPE(0), None) };
+    if r != DISP_CHANGE_SUCCESSFUL { bail!("Windows refused that resolution (code {}).", r.0) }
+    Ok(())
+}
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 #[derive(Default)]
 pub struct Source {
@@ -210,6 +234,6 @@ fn gdi(d: &Display, to: &Weak<Source>, pool: &mut Pool) -> Result<()> {
         }
         // Look for a better way or another desktop now and then.
         if desk::moved() || started.elapsed() > Duration::from_secs(20) || !displays().contains(d) { return Ok(()) }
-        std::thread::sleep(Duration::from_micros(1_000_000 / src.rate().min(20) as u64).saturating_sub(t.elapsed()));
+        std::thread::sleep(Duration::from_micros(1_000_000 / src.rate().min(30) as u64).saturating_sub(t.elapsed()));
     }
 }

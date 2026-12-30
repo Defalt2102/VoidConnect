@@ -7,7 +7,7 @@ use windows::{
     core::{w, PWSTR},
     Win32::{
         Graphics::Gdi::*,
-        System::{DataExchange::*, Power::*, RemoteDesktop::*, Shutdown::LockWorkStation, Threading::GetCurrentProcessId},
+        System::{DataExchange::*, Power::*, RemoteDesktop::*, Shutdown::LockWorkStation, Threading::*},
         UI::WindowsAndMessaging::*,
     },
 };
@@ -19,8 +19,10 @@ pub fn info(service: bool) -> HostInfo {
     macs.sort();
     macs.dedup();
     macs.truncate(4);
-    HostInfo { host: System::host_name().unwrap_or("Server".into()), os: System::long_os_version().unwrap_or("Windows".into()), version: vc_proto::VERSION.into(), macs, service }
+    HostInfo { host: System::host_name().unwrap_or("Server".into()), os: System::long_os_version().unwrap_or("Windows".into()), version: vc_proto::update::version(), macs, service }
 }
+/// On a busy server the picture and the mouse shouldn't have to wait for everything else.
+pub fn go_first() { unsafe { let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS); } vc_proto::precise(); }
 pub fn session() -> u32 { let mut s = 0; unsafe { let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut s); } s }
 pub fn user() -> Option<String> {
     let (mut p, mut n) = (PWSTR::null(), 0);

@@ -1,11 +1,14 @@
 # Installs what VoidConnect needs, builds the setups, and removes everything that was only needed for building.
 # Run it as your normal user. Windows asks for administrator rights only if Git or the C++ tools are missing.
-#   powershell -ExecutionPolicy Bypass -File build.ps1 [-Relay ADDRESS] [-Test] [-Keep]
+#   powershell -ExecutionPolicy Bypass -File build.ps1 [-Relay ADDRESS] [-NoPublish] [-Test] [-Keep]
+# It also publishes the new version on GitHub, where every installed VoidConnect finds it and updates itself.
+# -NoPublish leaves that out.
 # -Test also runs the tests. -Keep leaves the build files, which makes the next build much faster.
 # The relay is the one computer with a public address that brings all others together. The setups already know its address.
 param(
     [string]$Relay = 'voidconnect.nuggetguild.com',
     [string]$Out = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'VoidConnect Setup'),
+    [switch]$NoPublish,
     [switch]$Test,
     [switch]$Keep
 )
@@ -14,11 +17,15 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $repo = 'https://github.com/Defalt2102/VoidConnect.git'
 $toolchain = 'stable-x86_64-pc-windows-msvc'
-# The key of the relay stays in here, all else goes away in the end.
+$api = 'https://api.github.com/repos/Defalt2102/VoidConnect'
+# The keys of the relay and of the updates stay in here, all else goes away in the end.
 $base = Join-Path $env:LOCALAPPDATA 'VoidConnect-build'
 $work = Join-Path $base 'work'
 $temp = Join-Path $work 'temp'
 $Folder = Join-Path $work 'source'
+$public = Join-Path $work 'public'
+# Grows with every version.
+$build = [DateTime]::UtcNow.ToString('yyyyMMddHHmm')
 $tauri = @{ version = '2.13.1'; hash = 'B4ECDDD30C3150E0C9CA829A2B65D8C56E03ADFB94BB9BB2437CAFB2C0B32F3C' }
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Magenta }
@@ -146,43 +153,98 @@ function Get-Source {
         Run 'Updating the source' { git -C $Folder reset --hard FETCH_HEAD }
     } else {
         if (Test-Path $Folder) { Remove-Item $Folder -Recurse -Force }
-        Write-Host 'If a GitHub window opens, sign in there. The repository is private.'
         Run 'Downloading the source' { git clone --depth 1 --branch main $repo $Folder }
     }
     Run 'Downloading libraries' { cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path (Join-Path $Folder 'Cargo.toml') }
 }
+function New-Installer([string]$to) {
+    $made = Join-Path $Folder 'target\release\bundle\nsis'
+    # So that an older installer is never taken for the new one.
+    if (Test-Path $made) { Get-ChildItem $made -Filter '*-setup.exe' | Remove-Item }
+    Push-Location (Join-Path $Folder 'client')
+    try { Run 'Making the client installer' { cargo tauri bundle --bundles nsis } } finally { Pop-Location }
+    $setup = Get-ChildItem $made -Filter '*-setup.exe' | Select-Object -First 1
+    if (-not $setup) { throw "No client installer was made in $made." }
+    Copy-Item $setup.FullName $to -Force
+}
 function Build {
     Push-Location $Folder
+    $env:VOIDCONNECT_BUILD = $build
     try {
         if ($Test) { Step 'Tests'; Run 'The tests' { cargo test --workspace --locked } }
         Step 'Client and server'
         # Together, so that what both use is only built once and all processor cores stay busy.
-        Run 'Building' { cargo build --release --locked -p vc-receiver -p vc-client --features tauri/custom-protocol }
-        Step 'Client installer'
-        $made = Join-Path $Folder 'target\release\bundle\nsis'
-        # So that an older installer is never taken for the new one.
-        if (Test-Path $made) { Get-ChildItem $made -Filter '*-setup.exe' | Remove-Item }
-        Push-Location client
-        try { Run 'Making the client installer' { cargo tauri bundle --bundles nsis } } finally { Pop-Location }
-        $setup = Get-ChildItem $made -Filter '*-setup.exe' | Select-Object -First 1
-        if (-not $setup) { throw "No client installer was made in $made." }
-        New-Item -ItemType Directory -Force $Out | Out-Null
+        Run 'Building' { cargo build --release --locked -p vc-receiver -p vc-client -p vc-pack --features tauri/custom-protocol }
+        $release = Join-Path $Folder 'target\release'
+        $pack = Join-Path $release 'vc-pack.exe'
+        $script:sign = Join-Path $base 'update.key'
+        # Whoever has this key can sign updates. The other half goes into the setups, to check them.
+        $check = "$(& $pack key $sign)".Trim()
+        if ($check -notmatch '^[0-9a-f]{64}$') { throw 'The key for updates could not be made.' }
+        if (Test-Path $public) { Remove-Item $public -Recurse -Force }
+        New-Item -ItemType Directory -Force $Out, $public | Out-Null
         # Names of earlier versions of this script.
         'VoidConnect-Receiver.exe', 'VoidConnect-Setup.exe' | ForEach-Object { Remove-Item (Join-Path $Out $_) -ErrorAction SilentlyContinue }
-        $server = Join-Path $Folder 'target\release\VoidConnect-Receiver.exe'
-        Copy-Item $setup.FullName (Join-Path $Out 'VoidConnect Client Setup.exe') -Force
-        Copy-Item $server (Join-Path $Out 'VoidConnect Server Setup.exe') -Force
+
+        Step 'Client installer'
+        # One without anything secret for updates, and one that knows the relay for new computers.
+        $client = Join-Path $release 'VoidConnect.exe'
+        $plain = Join-Path $temp 'VoidConnect.exe'
+        Copy-Item $client $plain -Force
+        New-Installer (Join-Path $public 'VoidConnect-Client-Setup.exe')
+        Run 'Making the client setup' { & $pack stamp $sign $plain $client }
+        New-Installer (Join-Path $Out 'VoidConnect Client Setup.exe')
+        # Otherwise the next build with -Keep would publish this one.
+        Copy-Item $plain $client -Force
+
+        Step 'Server and relay'
+        $server = Join-Path $release 'VoidConnect-Receiver.exe'
+        Copy-Item $server (Join-Path $public 'VoidConnect-Server.exe') -Force
+        Run 'Making the server setup' { & $pack stamp $sign $server (Join-Path $Out 'VoidConnect Server Setup.exe') }
         # The same program. It looks at its name to know that it's the relay.
-        Copy-Item $server (Join-Path $Out 'VoidConnect Relay Server Setup.exe') -Force
+        Copy-Item (Join-Path $Out 'VoidConnect Server Setup.exe') (Join-Path $Out 'VoidConnect Relay Server Setup.exe') -Force
         # For a relay on Linux: one file with the key and the source, built over there.
-        $pack = Join-Path $temp 'source.tar.gz'
-        Run 'Packing the relay' { git archive --format=tar.gz -o $pack HEAD }
-        $script = [IO.File]::ReadAllText((Join-Path $Folder 'relay/setup.sh')).Replace('@KEY@', $env:VOIDCONNECT_RELAY_KEY)
-        $source = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pack), 'InsertLineBreaks')
-        [IO.File]::WriteAllText((Join-Path $Out 'VoidConnect Relay Linux Setup.sh'), ("$script`n__SOURCE__`n$source`n" -replace "`r", ''))
+        $source = Join-Path $public 'VoidConnect-Relay-Source.tar.gz'
+        Run 'Packing the relay' { git archive --format=tar.gz -o $source HEAD }
+        $script = [IO.File]::ReadAllText((Join-Path $Folder 'relay/setup.sh')).Replace('@KEY@', $env:VOIDCONNECT_RELAY_KEY).Replace('@RELAY@', ($env:VOIDCONNECT_RELAY -replace ':\d+$')).Replace('@UPDATE@', $check).Replace('@BUILD@', $build)
+        $text = [Convert]::ToBase64String([IO.File]::ReadAllBytes($source), 'InsertLineBreaks')
+        [IO.File]::WriteAllText((Join-Path $Out 'VoidConnect Relay Linux Setup.sh'), ("$script`n__SOURCE__`n$text`n" -replace "`r", ''))
+        # Also stops if the key of the relay got into one of these files.
+        Run 'Signing the update' { & $pack sign $sign $build $public }
+        $script:commit = "$(git rev-parse HEAD)".Trim()
     } finally { Pop-Location }
 }
 
+# Puts the update where all installed ones look for it. The setups work without it, so a problem here doesn't stop the script.
+function Publish {
+    Step 'Publishing the update'
+    if ($NoPublish) { Write-Host 'Left out.'; return $false }
+    $release = $null
+    try {
+        Write-Host 'If a GitHub window opens, sign in there. Git remembers it for the next time.'
+        $ask = "protocol=https`nhost=github.com`n`n"
+        $answer = $ask | git credential fill
+        $token = ($answer | Where-Object { $_ -like 'password=*' } | Select-Object -First 1) -replace '^password='
+        if (-not $token) { throw 'there is no sign-in for GitHub' }
+        $headers = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.github+json' }
+        # A draft first, so that nobody finds half an update.
+        $body = @{ tag_name = "build-$build"; target_commitish = $commit; name = "Build $build"; body = 'Installed versions update themselves with this. New computers need the setups from build.ps1.'; draft = $true } | ConvertTo-Json
+        $release = Invoke-RestMethod -UseBasicParsing -Method Post -Uri "$api/releases" -Headers $headers -ContentType 'application/json' -Body $body
+        $upload = $release.upload_url -replace '\{.*$'
+        foreach ($f in Get-ChildItem $public -File) {
+            Write-Host "  $($f.Name)"
+            $null = Invoke-RestMethod -UseBasicParsing -Method Post -Uri "${upload}?name=$($f.Name)" -Headers $headers -ContentType 'application/octet-stream' -InFile $f.FullName
+        }
+        $null = Invoke-RestMethod -UseBasicParsing -Method Patch -Uri "$api/releases/$($release.id)" -Headers $headers -ContentType 'application/json' -Body (@{ draft = $false; make_latest = 'true' } | ConvertTo-Json)
+        ($answer -join "`n") + "`n`n" | git credential approve
+        Write-Host "Build $build is out."
+        return $true
+    } catch {
+        Write-Host "The update was not published: $($_.Exception.Message)" -ForegroundColor Yellow
+        if ($release) { try { $null = Invoke-RestMethod -UseBasicParsing -Method Delete -Uri "$api/releases/$($release.id)" -Headers $headers } catch { } }
+        return $false
+    }
+}
 function Remove-Quietly([string]$path) {
     # A virus scanner can hold on to new files for a moment.
     foreach ($i in 1..5) {
@@ -215,8 +277,10 @@ try {
     Get-Tauri
     Wait-Cpp $cpp
     Build
+    $out_now = Publish
     Clear-Build
     Step ('Done in {0:n0} minutes' -f ((Get-Date) - $began).TotalMinutes)
+    if ($out_now) { Write-Host 'Installed servers and clients update themselves within about an hour. Those from before there were updates need the new setup once.' }
     Write-Host "Your files are in: $Out"
     Write-Host "First, one of these on $env:VOIDCONNECT_RELAY"
     Write-Host '  VoidConnect Relay Server Setup.exe   if it runs Windows'

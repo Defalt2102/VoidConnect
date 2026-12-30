@@ -17,6 +17,7 @@ type Guests = Arc<Mutex<HashMap<String, Guest>>>;
 pub async fn run(id: Identity, key: String, port: u16) -> Result<()> {
     if pair::normalize(&key).is_none() { bail!("the relay key is not valid") }
     let ep = quinn::Endpoint::server(server_config(&id)?, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))?;
+    gates(&id, port);
     let guests = Guests::default();
     // So that strangers can't use up the memory before they've shown the key.
     let doors = Arc::new(Semaphore::new(64));
@@ -40,6 +41,18 @@ pub async fn run(id: Identity, key: String, port: u16) -> Result<()> {
         });
     }
     Ok(())
+}
+/// The ways in for guests from strict networks. What a web server already has is left to it.
+fn gates(id: &Identity, port: u16) {
+    vc_proto::precise();
+    let any = |p| SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), p);
+    match roomy(any(443)) { Ok(s) => { tokio::spawn(tunnel::serve_udp(s)); } Err(_) => println!("UDP 443 is taken.") }
+    for p in [port, 443, 80] {
+        match std::net::TcpListener::bind(any(p)) {
+            Ok(l) => { let id = id.clone(); tokio::spawn(async move { tunnel::serve_tcp(l, &id).await }); }
+            Err(_) => println!("TCP {p} is taken. A web server there can pass {} on to TCP {port}.", tunnel::PATH),
+        }
+    }
 }
 async fn serve(conn: quinn::Connection, guests: Guests) {
     let Some(id) = peer_fingerprint(&conn).map(|f| short_id(&f)) else { return };
@@ -94,7 +107,7 @@ async fn session() -> Option<(UdpSocket, u16)> {
     let from = (rand::random::<u16>()) % n;
     for i in 0..n {
         let port = RELAY_SESSIONS.start() + (from + i) % n;
-        if let Ok(s) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await { return Some((s, port)) }
+        if let Some(s) = roomy(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port)).ok().and_then(|s| UdpSocket::from_std(s).ok()) { return Some((s, port)) }
     }
     None
 }

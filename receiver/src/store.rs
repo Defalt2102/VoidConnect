@@ -16,9 +16,13 @@ pub struct Config {
     pub password: String,
     /// Key of the one set by hand, which always works. The password itself isn't kept.
     pub own: Option<String>,
+    /// Key that updates have to be signed with, from the setup.
+    pub update: Option<String>,
+    /// A build that didn't keep running here.
+    pub skip: Option<u64>,
 }
 impl Default for Config {
-    fn default() -> Self { Self { port: vc_proto::DEFAULT_PORT, relay: None, relay_here: None, password: String::new(), own: None } }
+    fn default() -> Self { Self { port: vc_proto::DEFAULT_PORT, relay: None, relay_here: None, password: String::new(), own: None, update: None, skip: None } }
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Paired {
@@ -54,6 +58,9 @@ impl Store {
         std::fs::rename(&part, &to)?;
         Ok(())
     }
+    pub fn load<T: DeserializeOwned>(&self, f: &str) -> Option<T> { self.read(f) }
+    pub fn save(&self, f: &str, x: &impl Serialize) -> Result<()> { self.write(f, &serde_json::to_vec_pretty(x)?) }
+    pub fn forget(&self, f: &str) { let _ = std::fs::remove_file(self.dir.join(f)); }
     pub fn identity(&self) -> Result<Identity> {
         match std::fs::read(self.dir.join("identity")) {
             Ok(b) => Identity::from_bytes(&b),

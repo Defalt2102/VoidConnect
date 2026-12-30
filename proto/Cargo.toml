@@ -15,3 +15,12 @@ sha2 = "0.10"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"
+serde_json.workspace = true
+ring = "0.17"
+socket2 = "0.6"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+ureq = { version = "3", features = ["platform-verifier"], optional = true }
+
+[features]
+# Downloading updates. The relay on Linux leaves that to curl.
+fetch = ["dep:ureq"]

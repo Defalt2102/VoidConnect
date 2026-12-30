@@ -1,11 +1,24 @@
 //! The relay on its own, for a small rented server. Windows servers can run it inside the receiver instead.
 use anyhow::Result;
 use std::path::PathBuf;
-use vc_proto::{net::Identity, pair};
+use vc_proto::{net::Identity, pair, update};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let dir = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "voidconnect-relay-data".into()));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a[..] {
+        ["build"] => { println!("{}", update::build()); return Ok(()) }
+        // For update.sh: checks the signed list, and a file from it if one is given.
+        ["verify", key, list, sig, ref file @ ..] => {
+            let m = update::verify(&std::fs::read(list)?, &std::fs::read_to_string(sig)?, key)?;
+            if let [name, path] = file { m.check(name, &std::fs::read(path)?)? }
+            println!("{}", m.build);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let dir = PathBuf::from(args.first().cloned().unwrap_or_else(|| "voidconnect-relay-data".into()));
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?; }

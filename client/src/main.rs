@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tauri::{Manager, State, WebviewWindow};
-use vc_proto::{ClientMsg, Input, Reply, VideoWish, MAX_CLIPBOARD};
+use vc_proto::{update, ClientMsg, Input, Open, Reply, VideoWish, MAX_CLIPBOARD};
 use windows::{core::w, Win32::System::DataExchange::*};
 
 type F<'a> = State<'a, Arc<Fleet>>;
@@ -20,7 +20,7 @@ fn e(x: anyhow::Error) -> String { x.to_string() }
 #[tauri::command]
 fn load(f: F) -> serde_json::Value {
     let d = f.keep.data.lock().unwrap().clone();
-    json!({ "servers": d.servers, "settings": d.settings, "said": f.said(), "builtIn": vc_proto::built_in().is_some(), "version": vc_proto::VERSION })
+    json!({ "servers": d.servers, "settings": d.settings, "said": f.said(), "builtIn": f.keep.built.is_some(), "version": update::version(), "build": update::build() })
 }
 #[tauri::command]
 fn save_settings(f: F, settings: Settings) -> R<()> {
@@ -110,6 +110,45 @@ async fn focus(f: F<'_>, win: WebviewWindow, id: Option<String>, keys: bool) -> 
 }
 
 #[tauri::command]
+async fn modes(f: F<'_>, id: String, display: u32) -> R<Vec<(u32, u32)>> {
+    match f.ask(&id, Open::Modes { display }, Duration::from_secs(10)).await.map_err(e)? { Reply::Modes(m) => Ok(m), _ => Err("It gave an odd answer.".into()) }
+}
+#[tauri::command]
+async fn resize(f: F<'_>, id: String, display: u32, w: u32, h: u32) -> R<()> { f.ask(&id, Open::Resize { display, w, h }, Duration::from_secs(20)).await.map(|_| ()).map_err(e) }
+
+/// The build it changes to, or none if it has the newest.
+#[tauri::command]
+async fn update_server(f: F<'_>, id: String) -> R<Option<u64>> {
+    match f.ask(&id, Open::Update, Duration::from_secs(900)).await.map_err(e)? { Reply::Updating { build } => Ok(Some(build)), _ => Ok(None) }
+}
+async fn newer(f: &Fleet) -> R<Option<update::Manifest>> {
+    let key = f.keep.built.as_ref().map(|b| b.update.clone()).filter(|_| update::build() > 0).ok_or("This version was built by hand and doesn’t update itself.")?;
+    tauri::async_runtime::spawn_blocking(move || update::newer(&key)).await.map_err(|x| x.to_string())?.map_err(e)
+}
+/// Build number of a newer client.
+#[tauri::command]
+async fn newest(f: F<'_>) -> R<Option<u64>> { Ok(newer(&f).await?.map(|m| m.build)) }
+/// Closes this one. The installer puts the new one in its place and starts it.
+#[tauri::command]
+async fn update_client(f: F<'_>) -> R<()> {
+    let Some(m) = newer(&f).await? else { return Err("This is the newest version.".into()) };
+    let app = f.app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
+        let data = update::fetch(&m, update::CLIENT)?;
+        // A new folder for each, so that nobody can have put something there before.
+        let dir = std::env::temp_dir().join(format!("VoidConnect-{}-{}", m.build, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)?;
+        let exe = dir.join(update::CLIENT);
+        std::fs::write(&exe, data)?;
+        std::process::Command::new(exe).args(["/S", "/R", "/UPDATE"]).spawn()?;
+        Ok(())
+    }).await.map_err(|x| x.to_string())?.map_err(e)?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 async fn list(f: F<'_>, id: String, path: String) -> R<Reply> { f.list(&id, path).await.map_err(e) }
 #[tauri::command]
 async fn download(f: F<'_>, id: String, path: String, t: u32) -> R<String> {
@@ -153,6 +192,7 @@ fn carry(f: Arc<Fleet>) {
 }
 
 fn main() {
+    vc_proto::precise();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     tauri::async_runtime::set(rt.handle().clone());
     let _in = rt.enter();
@@ -168,7 +208,7 @@ fn main() {
             std::thread::spawn(move || carry(f));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![load, save_settings, save_server, remove_server, pair, present, connect, disconnect, retry, wake, look, wish, ack, input, act, focus, list, download, upload, choose_files, copy, ready])
+        .invoke_handler(tauri::generate_handler![load, save_settings, save_server, remove_server, pair, present, connect, disconnect, retry, wake, look, wish, ack, input, act, focus, modes, resize, update_server, newest, update_client, list, download, upload, choose_files, copy, ready])
         .run(tauri::generate_context!())
         .expect("window");
 }

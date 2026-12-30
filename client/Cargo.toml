@@ -12,7 +12,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-vc-proto = { path = "../proto" }
+vc-proto = { path = "../proto", features = ["fetch"] }
 anyhow.workspace = true
 tokio.workspace = true
 quinn.workspace = true

@@ -1,7 +1,7 @@
 //! Finding each other across the internet. Receivers stay signed in at a relay. It tells both sides where the other
 //! one is, so they can try the direct way, and offers a port that passes packets on for when no direct way exists.
 //! The connection itself always runs between client and receiver, the relay only ever sees encrypted packets.
-use crate::{msg::*, net::*, pair};
+use crate::{msg::*, net::*, pair, tunnel::{By, Tunnel}};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -61,21 +61,61 @@ pub fn near(port: u16) -> Vec<SocketAddr> {
     own().into_iter().collect()
 }
 
+/// A connection to the relay, and how its ports are reached.
 pub struct Relay {
     pub conn: quinn::Connection,
-    pub addr: SocketAddr,
+    addr: SocketAddr,
+    tunnel: Option<Tunnel>,
+    /// What the network lets through.
+    pub by: &'static str,
 }
-pub async fn enter(node: &Node, relay: &str, key: &str) -> Result<Relay> {
+/// Plain UDP first, as it's the quickest. Whatever answers first wins, so a network that blocks it only costs a moment.
+const WAYS: [(Option<By>, u16, u64, &str); 5] = [
+    (None, crate::RELAY_PORT, 0, "UDP 47801"),
+    (Some(By::Udp), 443, 600, "UDP 443"),
+    (Some(By::Tls), 443, 1100, "TCP 443"),
+    (Some(By::Web), 80, 1700, "TCP 80"),
+    (Some(By::Tls), crate::RELAY_PORT, 2300, "TCP 47801"),
+];
+pub async fn enter(node: &Node, relay: &str, key: &str) -> Result<Relay> { enter_by(node, relay, key, std::env::var("VOIDCONNECT_WAY").ok().as_deref()).await }
+/// `only` one of the ways, for tests.
+pub async fn enter_by(node: &Node, relay: &str, key: &str, only: Option<&str>) -> Result<Relay> {
     let addr = resolve(relay, crate::RELAY_PORT).await?;
-    let conn = node.dial(addr, Duration::from_secs(8)).await.map_err(|_| anyhow!("The relay doesn’t answer."))?;
+    let host = relay.trim().split(':').next().unwrap_or_default().to_string();
+    let mut tries = tokio::task::JoinSet::new();
+    for (by, port, wait, name) in WAYS {
+        if only.is_some_and(|o| o != name) { continue }
+        let (node, host, key) = (node.clone(), host.clone(), key.to_string());
+        tries.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let (tunnel, to) = match by {
+                None => (None, addr),
+                Some(by) => { let t = Tunnel::open(by, SocketAddr::new(addr.ip(), port), &host).await?; let d = t.door(crate::RELAY_PORT).await?; (Some(t), d) }
+            };
+            let conn = node.dial(to, Duration::from_secs(8)).await?;
+            greet(&conn, &key).await?;
+            anyhow::Ok(Relay { conn, addr, tunnel, by: name })
+        });
+    }
+    let mut refused = false;
+    while let Some(r) = tries.join_next().await {
+        match r { Ok(Ok(r)) => return Ok(r), Ok(Err(e)) => refused |= e.to_string() == WRONG, _ => {} }
+        if refused { break }
+    }
+    if refused { bail!(WRONG) }
+    bail!("The relay doesn’t answer.")
+}
+const WRONG: &str = "The relay key is wrong.";
+async fn greet(conn: &quinn::Connection, key: &str) -> Result<()> {
     let (mut w, mut r) = conn.open_bi().await?;
-    send(&mut w, &RelayAsk::Enter { proof: pair::prove(&conn, key, b"relay-guest")? }).await?;
+    send(&mut w, &RelayAsk::Enter { proof: pair::prove(conn, key, b"relay-guest")? }).await?;
     match tokio::time::timeout(Duration::from_secs(8), recv_max(&mut r, 4096)).await? {
-        Ok(RelaySay::Entered { proof }) if pair::check(&conn, key, b"relay", &proof) => Ok(Relay { conn, addr }),
-        _ => bail!("The relay key is wrong."),
+        Ok(RelaySay::Entered { proof }) if pair::check(conn, key, b"relay", &proof) => Ok(()),
+        _ => bail!(WRONG),
     }
 }
 impl Relay {
+    async fn at(&self, port: u16) -> Result<SocketAddr> { match &self.tunnel { Some(t) => t.door(port).await, None => Ok(SocketAddr::new(self.addr.ip(), port)) } }
     pub async fn ask(&self, q: &RelayAsk) -> Result<RelaySay> {
         let (mut w, mut r) = self.conn.open_bi().await?;
         send(&mut w, q).await?;
@@ -91,8 +131,8 @@ fn hello(role: u8, token: &[u8; 16]) -> Vec<u8> {
     b
 }
 /// The receiver's half: opens its router for the client and shows up at the relay port.
-pub async fn meet(node: Node, relay: SocketAddr, way: Way) {
-    let at = SocketAddr::new(relay.ip(), way.port);
+pub async fn meet(node: Node, relay: Arc<Relay>, way: Way) {
+    let Ok(at) = relay.at(way.port).await else { return };
     for i in 0..12u32 {
         node.poke(at, &hello(1, &way.token));
         for d in way.direct.iter().take(6) { node.poke(*d, b"hi") }
@@ -103,7 +143,7 @@ pub async fn meet(node: Node, relay: SocketAddr, way: Way) {
 pub async fn reach(node: &Node, relay: &Relay, id: &str) -> Result<(quinn::Connection, bool)> {
     let port = node.ep.local_addr()?.port();
     let RelaySay::Way(way) = relay.ask(&RelayAsk::Dial { id: id.into(), near: near(port) }).await? else { bail!("The relay gave an odd answer.") };
-    let at = SocketAddr::new(relay.addr.ip(), way.port);
+    let at = relay.at(way.port).await?;
     let mut tries = tokio::task::JoinSet::new();
     for d in way.direct.iter().copied().take(6) {
         let n = node.clone();
