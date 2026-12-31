@@ -1,13 +1,13 @@
-//! Cursor, clipboard, and what the client shows about this machine.
+//! Cursor, and what the client shows about this machine.
 use anyhow::Result;
-use std::{net::{Ipv4Addr, UdpSocket}, time::Duration};
+use std::net::{Ipv4Addr, UdpSocket};
 use sysinfo::{Networks, System};
-use vc_proto::{HostInfo, ServerMsg, MAX_CLIPBOARD};
+use vc_proto::{HostInfo, ServerMsg};
 use windows::{
-    core::{w, PWSTR},
+    core::PWSTR,
     Win32::{
         Graphics::Gdi::*,
-        System::{DataExchange::*, Power::*, RemoteDesktop::*, Shutdown::LockWorkStation, Threading::*},
+        System::{Power::*, RemoteDesktop::*, Shutdown::LockWorkStation, Threading::*},
         UI::WindowsAndMessaging::*,
     },
 };
@@ -123,27 +123,4 @@ unsafe fn picture(c: HICON) -> Option<ServerMsg> {
         }
     };
     Some(ServerMsg::Cursor { w: w as u16, h: h as u16, hot_x: i.xHotspot as u16, hot_y: i.yHotspot as u16, rgba })
-}
-
-/// Text in the clipboard, without what password managers mark as secret.
-pub struct Clip { seq: u32, own: Option<String>, secret: u32 }
-impl Clip {
-    pub fn new() -> Self { unsafe { Self { seq: GetClipboardSequenceNumber(), own: None, secret: RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) } } }
-    pub fn changed(&mut self) -> Option<String> {
-        let n = unsafe { GetClipboardSequenceNumber() };
-        if n == self.seq { return None }
-        self.seq = n;
-        if unsafe { IsClipboardFormatAvailable(self.secret).is_ok() } { return None }
-        let t = arboard::Clipboard::new().ok()?.get_text().ok()?;
-        if t.is_empty() || t.len() > MAX_CLIPBOARD || self.own.as_ref() == Some(&t) { return None }
-        self.own = Some(t.clone());
-        Some(t)
-    }
-    pub fn set(&mut self, t: String) {
-        for _ in 0..5 {
-            if arboard::Clipboard::new().and_then(|mut c| c.set_text(t.clone())).is_ok() { self.own = Some(t); break }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        self.seq = unsafe { GetClipboardSequenceNumber() };
-    }
 }

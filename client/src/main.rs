@@ -1,5 +1,6 @@
 //! VoidConnect: all your servers in one window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod clip;
 mod fleet;
 mod keep;
 mod keys;
@@ -10,8 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tauri::{Manager, State, WebviewWindow};
-use vc_proto::{update, ClientMsg, Input, Open, Reply, VideoWish, MAX_CLIPBOARD};
-use windows::{core::w, Win32::System::DataExchange::*};
+use vc_proto::{update, ClientMsg, Input, Open, Reply, VideoWish};
 
 type F<'a> = State<'a, Arc<Fleet>>;
 type R<T> = Result<T, String>;
@@ -93,10 +93,9 @@ fn act(f: F, id: String, what: String) -> R<()> {
 /// Which server has the keyboard. None gives everything back to Windows.
 #[tauri::command]
 async fn focus(f: F<'_>, win: WebviewWindow, id: Option<String>, keys: bool) -> R<()> {
-    let before = std::mem::replace(&mut *f.front.lock().unwrap(), id.clone());
+    *f.front.lock().unwrap() = id.clone();
     match id {
         Some(id) => {
-            if before.as_ref() != Some(&id) && f.keep.settings().clipboard { if let Some(t) = tauri::async_runtime::spawn_blocking(clipboard).await.ok().flatten() { let _ = f.tell(&id, ClientMsg::Clipboard(t)); } }
             if keys && f.keep.settings().system_keys {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let fl = f.inner().clone();
@@ -163,33 +162,11 @@ async fn choose_files() -> Vec<PathBuf> {
 }
 #[tauri::command]
 fn copy(text: String) -> R<()> { arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|x| x.to_string()) }
+/// Whether files that are too big to be copied by themselves shall be, or an end to those on their way.
+#[tauri::command]
+fn clip(f: F, id: String, go: bool) { f.clip(if go { clip::Job::Go(id) } else { clip::Job::Stop(id) }) }
 #[tauri::command]
 fn ready(win: WebviewWindow) { let _ = win.show(); }
-
-/// Text only, and nothing a password manager marked as secret.
-fn clipboard() -> Option<String> {
-    unsafe { if IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))).is_ok() { return None } }
-    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD)
-}
-/// Carries text between this clipboard and the server in front.
-fn carry(f: Arc<Fleet>) {
-    let mut seq = unsafe { GetClipboardSequenceNumber() };
-    let mut last = None;
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let new = f.clip.lock().unwrap().take();
-        if let Some(t) = new {
-            if arboard::Clipboard::new().and_then(|mut c| c.set_text(t.clone())).is_ok() { last = Some(t); seq = unsafe { GetClipboardSequenceNumber() }; }
-            continue;
-        }
-        let n = unsafe { GetClipboardSequenceNumber() };
-        if n == seq { continue }
-        seq = n;
-        if !f.keep.settings().clipboard { continue }
-        let Some(id) = f.front.lock().unwrap().clone() else { continue };
-        if let Some(t) = clipboard() { if last.as_ref() != Some(&t) { let _ = f.tell(&id, ClientMsg::Clipboard(t.clone())); last = Some(t); } }
-    }
-}
 
 fn main() {
     vc_proto::precise();
@@ -203,12 +180,14 @@ fn main() {
                 Ok(k) => Arc::new(k),
                 Err(x) => { rfd::MessageDialog::new().set_title("VoidConnect").set_description(x.to_string()).show(); std::process::exit(1) }
             };
-            let f = Fleet::new(app.handle().clone(), keep)?;
+            let (clips, jobs) = std::sync::mpsc::channel();
+            let f = Fleet::new(app.handle().clone(), keep, clips)?;
             app.manage(f.clone());
-            std::thread::spawn(move || carry(f));
+            let rt = tokio::runtime::Handle::current();
+            std::thread::spawn(move || { let _in = rt.enter(); clip::carry(f, jobs) });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![load, save_settings, save_server, remove_server, pair, present, connect, disconnect, retry, wake, look, wish, ack, input, act, focus, modes, resize, update_server, newest, update_client, list, download, upload, choose_files, copy, ready])
+        .invoke_handler(tauri::generate_handler![load, save_settings, save_server, remove_server, pair, present, connect, disconnect, retry, wake, look, wish, ack, input, act, focus, modes, resize, update_server, newest, update_client, list, download, upload, choose_files, copy, clip, ready])
         .run(tauri::generate_context!())
         .expect("window");
 }

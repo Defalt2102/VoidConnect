@@ -1,5 +1,5 @@
 //! The part that talks to clients. Runs in the session that has the screen.
-use crate::{capture::{self, Hub}, desk, files, input::{self, Do}, service, store::Store, system, update, video};
+use crate::{capture::{self, Hub}, clip::Desk, desk, files, input::{self, Do}, service, store::Store, system, update, video};
 use anyhow::{bail, Result};
 use std::{net::{Ipv4Addr, SocketAddr}, sync::{atomic::{AtomicUsize, Ordering::Relaxed}, mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
 use tokio::sync::{mpsc, Semaphore};
@@ -180,8 +180,8 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
     { let (c, h, s) = (ctl.clone(), host.hub.clone(), say.clone()); std::thread::Builder::new().name("video".into()).spawn(move || video::run(c, h, pics, s))?; }
     let (hands, jobs) = std_mpsc::channel();
     std::thread::Builder::new().name("input".into()).spawn(move || input::run(jobs))?;
-    let (clip, clips) = std_mpsc::channel::<String>();
-    { let (c, s) = (ctl.clone(), say.clone()); std::thread::Builder::new().name("watch".into()).spawn(move || watch(c, s, clips))?; }
+    let clips = Desk::new(host.service, say.clone())?;
+    { let (c, s) = (ctl.clone(), say.clone()); std::thread::Builder::new().name("watch".into()).spawn(move || watch(c, s))?; }
 
     let write = async {
         while let Some(m) = said.recv().await { send(&mut w, &m).await? }
@@ -211,7 +211,7 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
                     hands.send(Do::Input(i, d))?;
                 }
                 ClientMsg::TypeText(t) => if t.len() <= 20_000 { hands.send(Do::Type(t))? } else { say.send(ServerMsg::Notice("That text is too long to type.".into()))? },
-                ClientMsg::Clipboard(t) => { let _ = clip.send(t); }
+                ClientMsg::Clipboard(t) => clips.text(t),
                 ClientMsg::CtrlAltDel => if !service::ask_for_sas() { say.send(ServerMsg::Notice("Ctrl+Alt+Del needs the installed service.".into()))? },
                 ClientMsg::Lock => if let Err(e) = system::lock() { say.send(ServerMsg::Notice(format!("It can’t be locked: {e}")))? },
                 ClientMsg::Restart => { host.store.log("Restart asked for"); if let Err(e) = system::restart() { say.send(ServerMsg::Notice(e.to_string()))? } }
@@ -224,8 +224,8 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
     let transfers = async {
         loop {
             let (w, r) = conn.accept_bi().await?;
-            let host = host.clone();
-            tokio::spawn(async move { let _ = transfer(&host, w, r).await; });
+            let (host, clips) = (host.clone(), clips.clone());
+            tokio::spawn(async move { let _ = transfer(&host, &clips, w, r).await; });
         }
         #[allow(unreachable_code)]
         anyhow::Ok(())
@@ -241,14 +241,18 @@ async fn session(host: &Arc<Host>, conn: &quinn::Connection, fp: &str, mut w: qu
     };
     tokio::select! { x = write => x, x = show => x, x = read => x, x = transfers => x, x = allowed => x }
 }
-async fn transfer(host: &Arc<Host>, mut w: quinn::SendStream, mut r: quinn::RecvStream) -> Result<()> {
+async fn transfer(host: &Arc<Host>, clips: &Desk, mut w: quinn::SendStream, mut r: quinn::RecvStream) -> Result<()> {
     let _ = w.set_priority(-5);
     let service = host.service;
-    let done = match recv_max(&mut r, 70_000).await? {
+    // Lists of copied files can be long.
+    let done = match recv(&mut r).await? {
         Open::List { path } => files::list(service, path).await.map(Some),
         Open::Download { path } => files::download(service, path, &mut w).await.map(|_| None),
         Open::Upload { dir, name, size } => files::upload(service, dir, name, size, &mut r).await.map(Some),
         Open::Update => return update_now(host, &mut w).await,
+        Open::Clips => { let _ = w.set_priority(0); return clips.offers(&mut w).await }
+        Open::ClipGet { n } => clips.get(n, &mut w).await.map(|_| None),
+        Open::ClipPut(c) => clips.put(c, &mut r).await.map(Some),
         Open::Modes { display } => on_display(display, |d| Ok(Reply::Modes(capture::modes(d)))).await.map(Some),
         Open::Resize { display, w, h } => on_display(display, move |d| capture::resize(d, w, h).map(|_| Reply::Done)).await.map(Some),
         _ => bail!("not a transfer"),
@@ -272,22 +276,17 @@ async fn on_display(display: u32, f: impl FnOnce(&Display) -> Result<Reply> + Se
     });
     told.await?
 }
-/// Everything that Windows only tells when asked: cursor, clipboard, displays, load.
-fn watch(ctl: Arc<video::Ctl>, say: mpsc::UnboundedSender<ServerMsg>, clips: std_mpsc::Receiver<String>) {
+/// Everything that Windows only tells when asked: cursor, displays, load.
+fn watch(ctl: Arc<video::Ctl>, say: mpsc::UnboundedSender<ServerMsg>) {
     let mut sys = sysinfo::System::new();
-    let (mut cursor, mut clip, mut shown, mut awake) = (system::CursorWatch::default(), system::Clip::new(), vec![], false);
+    let (mut cursor, mut shown, mut awake) = (system::CursorWatch::default(), vec![], false);
     for n in 0u64.. {
         let on = ctl.watching().is_some();
         if on != awake { system::stay_awake(on); awake = on; cursor.again(); }
         if on { crate::desk::follow(); if let Some(m) = cursor.look() { let _ = say.send(m); } }
-        if n % 10 == 0 { if let Some(t) = clip.changed() { let _ = say.send(ServerMsg::Clipboard(t)); } }
         if n % 12 == 0 { let d = capture::displays(); if d != shown { let _ = say.send(ServerMsg::Displays(d.clone())); shown = d; } }
         if n % 100 == 0 && say.send(system::stats(&mut sys)).is_err() { return }
-        match clips.recv_timeout(Duration::from_millis(if on { 25 } else { 50 })) {
-            Ok(t) => clip.set(t),
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => return,
-        }
+        std::thread::sleep(Duration::from_millis(if on { 25 } else { 50 }));
     }
 }
 

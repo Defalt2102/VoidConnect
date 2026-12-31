@@ -21,6 +21,29 @@ pub enum Open {
     /// Sizes the display can have.
     Modes { display: u32 },
     Resize { display: u32, w: u32, h: u32 },
+    /// Stays open. The receiver says here what else than text was copied over there.
+    Clips,
+    /// Asks for what was offered as `n`.
+    ClipGet { n: u64 },
+    /// The picture or the files follow, one after the other.
+    ClipPut(Clip),
+}
+
+/// Something in a clipboard that goes over a stream of its own.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Clip { Picture { size: u64 }, Files(Vec<ClipItem>) }
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ClipItem {
+    /// Below the folder it was copied from, with slashes.
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+}
+#[derive(Serialize, Deserialize, Debug)]
+pub enum ClipSay {
+    /// Comes first, so the client knows that this version can do it.
+    Hello,
+    Offer { n: u64, clip: Clip },
 }
 
 #[derive(Serialize, Deserialize, Debug)]

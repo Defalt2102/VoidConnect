@@ -16,7 +16,7 @@ use windows::{
 };
 
 /// Runs `f` as the signed-in user. Without the service we are that user already.
-async fn as_user<T: Send + 'static>(service: bool, f: impl FnOnce(PathBuf) -> Result<T> + Send + 'static) -> Result<T> {
+pub async fn as_user<T: Send + 'static>(service: bool, f: impl FnOnce(PathBuf) -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(move || {
         if !service { return f(PathBuf::from(std::env::var_os("USERPROFILE").context("no home folder")?)) }
         struct Back(HANDLE);
@@ -65,7 +65,8 @@ pub async fn download(service: bool, path: String, w: &mut quinn::SendStream) ->
     }).await?;
     send(w, &Reply::File { size }).await?;
     let mut f = tokio::fs::File::from_std(f).take(size);
-    copy(&mut f, w).await?;
+    // From here on an answer would end up in the file, so a failure has to end the stream.
+    if let Err(e) = copy(&mut f, w).await { let _ = w.reset(1u32.into()); return Err(e) }
     Ok(())
 }
 pub async fn upload(service: bool, dir: String, name: String, size: u64, r: &mut quinn::RecvStream) -> Result<Reply> {

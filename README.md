@@ -117,6 +117,8 @@ A newer change replaces one that still waits. `build.ps1` can publish too, witho
 | Ctrl+Alt+F | Files |
 | Ctrl+Alt+Enter | Full screen |
 
+The clipboard is shared with the server in front, in both directions: text, pictures, files and folders. Copy on one side and paste on the other. Files are carried over first, so wait for "ready to paste". Above 100 MB it asks before. Pictures and files you copy on your own computer only go to a server once you're back in its window. Files you cut are copied, too. Attachments straight from a mail program or a ZIP folder have to be saved first. Settings > **Shared clipboard** turns all of this off.
+
 Drop files on a server's screen to upload them. In full screen, move the mouse to the top edge for the toolbar.
 
 ## How it's protected

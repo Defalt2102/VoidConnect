@@ -29,8 +29,41 @@ const hole = () => h('span.void', { 'aria-hidden': 'true' }, h('i.void-glow'), h
 function toast(text) {
   const t = h('div.toast', {}, String(text))
   $('#toasts').append(t)
-  while ($('#toasts').children.length > 4) $('#toasts').firstChild.remove()
+  for (const x of [...$('#toasts').children].filter(x => !x.classList.contains('clip')).slice(0, -4)) x.remove()
   setTimeout(() => t.animate({ opacity: 0 }, 200).finished.then(() => t.remove()), 3200 + String(text).length * 35)
+}
+/** One per server, for pictures and files that go through the clipboard. */
+const clips = new Map()
+function clip(id, is) {
+  const old = clips.get(id), name = byId(id)?.name ?? 'the server'
+  const what = is.files === 1 ? is.name : is.files ? `${is.files} files` : 'the picture'
+  const drop = () => { clearTimeout(old?.show); clearTimeout(old?.end); old?.el.remove(); clips.delete(id) }
+  const button = (text, go) => h('button', { type: 'button', onclick: () => { answer(go); if (active()) of(active()).screen?.canvas.focus() } }, text)
+  const answer = go => { void run(invoke('clip', { id, go })); clip(id, { is: 'gone' }) }
+  if (is.is === 'moving') {
+    let c = old
+    if (!c?.moving) {
+      drop()
+      c = { moving: true, el: h('div.toast.clip', {}, h('span'), h('progress', { max: 1, value: 0 }), button('Stop', false)) }
+      // Most are there at once and need no words.
+      c.show = setTimeout(() => $('#toasts').append(c.el), 500)
+      clips.set(id, c)
+    }
+    c.el.firstChild.textContent = `${what[0].toUpperCase()}${what.slice(1)} ${is.up ? 'to' : 'from'} ${name}, ${size(is.done)} of ${size(is.all)}`
+    c.el.children[1].value = is.all ? is.done / is.all : 0
+    // A last word can still come after a stop.
+    clearTimeout(c.end); c.end = setTimeout(() => clip(id, { is: 'gone' }), 60000)
+  } else if (is.is === 'asks') {
+    drop()
+    const el = h('div.toast.clip', {}, h('span', {}, `Copy ${what} ${is.up ? 'to' : 'from'} ${name}? That’s ${size(is.all)}.`), button('Copy', true), button('No', false))
+    clips.set(id, { el, end: setTimeout(() => answer(false), 60000) })
+    $('#toasts').append(el)
+  } else {
+    const shown = old?.el.isConnected
+    drop()
+    if (is.is === 'failed') toast(`${name}: ${is.why}`)
+    else if (is.is === 'done' && (is.files || shown)) toast(`${is.files > 1 ? `${is.files} files are` : is.files ? 'The file is' : 'The picture is'} ready to paste ${is.up ? `on ${name}` : 'here'}.`)
+  }
 }
 const run = p => p.catch(e => { toast(e); return undefined })
 const size = n => { let i = 0; while (n >= 1000 && i < 4) { n /= 1024; i++ } return `${i && n < 10 ? n.toFixed(1) : Math.round(n)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}` }
@@ -562,7 +595,7 @@ function openSettings() {
     h('div.two', {}, field('relay', 'Relay', settings.relay, { placeholder: builtIn ? 'Built in' : 'relay.example.com' }), field('relayKey', 'Relay key', settings.relayKey, { type: 'password', placeholder: builtIn ? 'Built in' : '' })),
     h('p.hint', {}, 'The relay helps to find servers in other networks. It never sees what’s on the screen.'),
     field('device', 'Name of this device', settings.device, { required: true, maxLength: 60 }), seg,
-    sw('previews', 'Live previews', 'Small pictures of connected servers in the overview'), sw('clipboard', 'Shared clipboard', 'Text only, and only with the server in front'), sw('systemKeys', 'Pass on Windows keys', 'Alt+Tab and the Windows key go to the server'),
+    sw('previews', 'Live previews', 'Small pictures of connected servers in the overview'), sw('clipboard', 'Shared clipboard', 'Text, pictures and files, only with the server in front'), sw('systemKeys', 'Pass on Windows keys', 'Alt+Tab and the Windows key go to the server'),
     h('p.hint', {}, `VoidConnect ${version}`),
   ], 'Save', async f => { const e = f.elements; await invoke('save_settings', { settings: { relay: e.relay.value.trim(), relayKey: e.relayKey.value.trim(), device: e.device.value.trim(), theme, previews: e.previews.checked, clipboard: e.clipboard.checked, systemKeys: e.systemKeys.checked } }); await reload() })
   d.addEventListener('close', () => look(settings.theme))
@@ -639,6 +672,7 @@ async function reload() {
 }
 listen('vc', ({ payload: { id, kind, is } }) => {
   if (kind === 'transfer') { const m = moves.get(is.t); if (m) { Object.assign(m, is); drawMoves() } return }
+  if (kind === 'clip') { clip(id, is); return }
   // A last word from a connection that was just closed.
   if (!open.includes(id)) return
   const l = of(id)

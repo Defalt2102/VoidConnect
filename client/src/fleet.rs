@@ -1,5 +1,5 @@
 //! One connection for every server someone chose to connect to, renewed until they close it. Nothing connects by itself.
-use crate::keep::{Keep, Server};
+use crate::{clip::Job, keep::{Keep, Server}};
 use anyhow::{anyhow, bail, Result};
 use serde_json::json;
 use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -16,6 +16,8 @@ struct Live {
     wish: Option<VideoWish>,
     eye: Option<Eye>,
     said: HashMap<&'static str, serde_json::Value>,
+    /// Whether its version can share more than text. None until it's clear.
+    clips: Option<bool>,
 }
 struct Link { live: Arc<Mutex<Live>>, hurry: Arc<Notify>, task: JoinHandle<()> }
 pub struct Fleet {
@@ -28,12 +30,12 @@ pub struct Fleet {
     doors: Semaphore,
     /// The server in front, the only one that gets this computer's clipboard.
     pub front: Mutex<Option<String>>,
-    pub clip: Mutex<Option<String>>,
+    clips: std::sync::mpsc::Sender<Job>,
 }
 impl Fleet {
-    pub fn new(app: AppHandle, keep: Arc<Keep>) -> Result<Arc<Self>> {
+    pub fn new(app: AppHandle, keep: Arc<Keep>, clips: std::sync::mpsc::Sender<Job>) -> Result<Arc<Self>> {
         let node = Node::new(&keep.identity, "0.0.0.0:0".parse()?, false)?;
-        Ok(Arc::new(Self { app, keep, node, relay: Default::default(), links: Default::default(), chosen: Default::default(), doors: Semaphore::new(12), front: Default::default(), clip: Default::default() }))
+        Ok(Arc::new(Self { app, keep, node, relay: Default::default(), links: Default::default(), chosen: Default::default(), doors: Semaphore::new(12), front: Default::default(), clips }))
     }
     pub fn connect(self: &Arc<Self>, id: &str) -> Result<()> {
         if self.keep.server(id).is_none() { bail!("That server isn’t in the list.") }
@@ -57,7 +59,10 @@ impl Fleet {
     /// Tries everything that's offline again at once, after a change of settings or when the laptop wakes up.
     pub fn hurry(&self, id: Option<&str>) { for (k, l) in self.links.lock().unwrap().iter() { if id.is_none_or(|i| i == k) { l.hurry.notify_one() } } }
     fn live(&self, id: &str) -> Result<Arc<Mutex<Live>>> { self.links.lock().unwrap().get(id).map(|l| l.live.clone()).ok_or_else(|| anyhow!("You aren’t connected to that server.")) }
-    fn conn(&self, id: &str) -> Result<quinn::Connection> { self.live(id)?.lock().unwrap().conn.clone().ok_or_else(|| anyhow!("The server is offline.")) }
+    pub fn clip(&self, j: Job) { let _ = self.clips.send(j); }
+    pub fn clip_says(&self, id: &str, what: serde_json::Value) { let _ = self.app.emit("vc", json!({ "id": id, "kind": "clip", "is": what })); }
+    pub fn can_clip(&self, id: &str) -> Option<bool> { self.live(id).ok()?.lock().unwrap().clips }
+    pub fn conn(&self, id: &str) -> Result<quinn::Connection> { self.live(id)?.lock().unwrap().conn.clone().ok_or_else(|| anyhow!("The server is offline.")) }
     fn say(&self, live: &Mutex<Live>, id: &str, kind: &'static str, what: serde_json::Value) {
         if matches!(kind, "state" | "stats" | "displays" | "info") { live.lock().unwrap().said.insert(kind, what.clone()); }
         let _ = self.app.emit("vc", json!({ "id": id, "kind": kind, "is": what }));
@@ -79,7 +84,7 @@ impl Fleet {
                     let e = self.talk(&s, &conn, way, &live).await.err().unwrap_or_else(|| anyhow!("The connection ended."));
                     let unpaired = matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == 2u32.into());
                     conn.close(0u32.into(), b"");
-                    { let mut l = live.lock().unwrap(); l.conn = None; l.tell = None; }
+                    { let mut l = live.lock().unwrap(); l.conn = None; l.tell = None; l.clips = None; }
                     if t.elapsed() > Duration::from_secs(10) { wait = 1.0 }
                     if unpaired { wait = 60.0; anyhow!("The password has changed. Enter the new one.") } else { e }
                 }
@@ -132,8 +137,7 @@ impl Fleet {
                     ServerMsg::CursorHidden => self.say(live, id, "cursor", json!(null)),
                     ServerMsg::Encoder(n) => self.say(live, id, "encoder", json!(n)),
                     ServerMsg::Notice(n) => self.say(live, id, "notice", json!(n)),
-                    // Only from the server in front, the others stay out of this computer's clipboard.
-                    ServerMsg::Clipboard(t) => if self.keep.settings().clipboard && self.front.lock().unwrap().as_ref() == Some(id) { *self.clip.lock().unwrap() = Some(t) },
+                    ServerMsg::Clipboard(t) => self.clip(Job::Text(id.clone(), t)),
                 }
             }
             #[allow(unreachable_code)]
@@ -155,6 +159,21 @@ impl Fleet {
             #[allow(unreachable_code)]
             anyhow::Ok(())
         };
+        // Older versions end this stream right away, and then it's only text.
+        let clips = async {
+            let e: Result<()> = async {
+                let (mut w, mut r) = conn.open_bi().await?;
+                send(&mut w, &Open::Clips).await?;
+                loop {
+                    match recv(&mut r).await? {
+                        ClipSay::Hello => live.lock().unwrap().clips = Some(true),
+                        ClipSay::Offer { n, clip } => self.clip(Job::Offer(id.clone(), n, clip)),
+                    }
+                }
+            }.await;
+            if e.is_err() { live.lock().unwrap().clips = Some(false); }
+            std::future::pending::<Result<()>>().await
+        };
         let pulse = async {
             let mut before = conn.stats().udp_rx.bytes;
             loop {
@@ -166,7 +185,7 @@ impl Fleet {
             #[allow(unreachable_code)]
             anyhow::Ok(())
         };
-        tokio::select! { x = write => x, x = read => x, x = watch => x, x = pulse => x }
+        tokio::select! { x = write => x, x = read => x, x = watch => x, x = pulse => x, x = clips => x }
     }
 
     pub fn tell(&self, id: &str, m: ClientMsg) -> Result<()> {

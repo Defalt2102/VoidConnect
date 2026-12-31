@@ -1,6 +1,7 @@
 //! VoidConnect Receiver: goes on every computer that should be reachable.
 mod agent;
 mod capture;
+mod clip;
 mod desk;
 mod encode;
 mod files;

@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 vc-proto = { path = "../proto", features = ["fetch"] }
+vc-clip = { path = "../clip" }
 vc-relay = { path = "../relay" }
 anyhow.workspace = true
 tokio.workspace = true

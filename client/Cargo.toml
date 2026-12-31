@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 vc-proto = { path = "../proto", features = ["fetch"] }
+vc-clip = { path = "../clip" }
 anyhow.workspace = true
 tokio.workspace = true
 quinn.workspace = true
